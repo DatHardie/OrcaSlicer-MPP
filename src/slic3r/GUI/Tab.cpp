@@ -646,6 +646,18 @@ void Tab::create_preset_tab()
     this->SetSizer(m_main_sizer);
     //this->Layout();
     m_page_view = m_parent->get_paged_view();
+    // Unloaded plate: no preset choice or edits.
+    auto preset_tab = [](const Tab* tab) {
+        return tab != nullptr &&
+               (tab->type() == Preset::TYPE_PRINTER || tab->type() == Preset::TYPE_PRINT || tab->type() == Preset::TYPE_FILAMENT);
+    };
+    if (preset_tab(this)) {
+        Plater::lock_while_plate_unloaded(this);
+        // Shared page view: only for preset tabs.
+        Plater::lock_while_plate_unloaded(m_page_view, [this, preset_tab]() {
+            return preset_tab(dynamic_cast<const Tab*>(m_parent->get_current_tab()));
+        });
+    }
 
     // Initialize the page.
 /*#ifdef __WXOSX__
@@ -2812,6 +2824,15 @@ void Tab::apply_config_from_cache()
     if (was_applied)
         update_dirty();
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__<<boost::format(": exit, was_applied=%1%")%was_applied;
+}
+
+// What apply_config_from_cache would apply.
+DynamicPrintConfig Tab::get_cache_config() const
+{
+    DynamicPrintConfig config;
+    if (!m_cache_config.empty())
+        config.apply_only(m_cache_config, m_cache_options);
+    return config;
 }
 
 // Call a callback to update the selection of presets on the plater:
@@ -7380,6 +7401,9 @@ void Tab::load_current_preset()
                 Model& model = wxGetApp().plater()->model();
                 size_t num_objects = model.objects.size();
                 for (int i = 0; i < num_objects; ++i) {
+                    // Other printers' objects keep their values.
+                    if (wxGetApp().plater()->keeps_object_values(i))
+                        continue;
                     ModelObject* object = model.objects[i];
                     DynamicPrintConfig object_config = object->config.get();
                     if (!object_config.empty()) {
@@ -7562,6 +7586,10 @@ bool Tab::select_preset(
                                         %idx_new %preset_name;
         }
     }
+    // Another slot's printer: jump to its plates.
+    if (Plater* plater = wxGetApp().plater(); m_type == Preset::TYPE_PRINTER && !delete_current && plater != nullptr &&
+        plater->jump_to_printer_plates(preset_name))
+        return m_presets->get_edited_preset().name == preset_name;
     //BBS: add project embedded preset logic and refine is_external
     assert(! delete_current || (m_presets->get_edited_preset().name != preset_name && (m_presets->get_edited_preset().is_user() || m_presets->get_edited_preset().is_project_embedded)));
     //assert(! delete_current || (m_presets->get_edited_preset().name != preset_name && m_presets->get_edited_preset().is_user()));
@@ -8230,6 +8258,10 @@ void Tab::transfer_options(const std::string &name_from, const std::string &name
 {
     if (options.empty())
         return;
+    // Another slot's printer: transfer on its plates.
+    if (Plater* plater = wxGetApp().plater(); m_type == Preset::TYPE_PRINTER && plater != nullptr &&
+        plater->jump_to_printer_plates(name_to) && m_presets->get_edited_preset().name != name_to)
+        return;
 
     Preset* preset_from = m_presets->find_preset(name_from);
     Preset* preset_to = m_presets->find_preset(name_to);
@@ -8263,6 +8295,8 @@ void Tab::save_preset(std::string name /*= ""*/, bool detach, bool save_to_proje
     // ORCA: Validate before opening any save-name UI for filament presets.
     if (!validate_filament_temperature_pairs())
         return;
+    // Not nested in select_preset's unsaved dialog.
+    const bool own_name = name.empty();
 
     // since buttons(and choices too) don't get focus on Mac, we set focus manually
     // to the treectrl so that the EVT_* events are fired for the input field having
@@ -8312,8 +8346,18 @@ void Tab::save_preset(std::string name /*= ""*/, bool detach, bool save_to_proje
         if (nullptr != _curr_printer && compatible_printers && compatible_printers->values.empty())
             compatible_printers->values.push_back(_curr_printer->name);
     }
+    // Another slot's printer: saved for its plates.
+    Plater* plater = m_type == Preset::TYPE_PRINTER && own_name ? wxGetApp().plater() : nullptr;
+    DynamicPrintConfig kept_changes;
+    if (plater != nullptr && plater->has_plate_printers() && m_presets->current_is_dirty())
+        kept_changes.apply_only(edited_preset.config, m_presets->current_dirty_options());
     // Save the preset into Slic3r::data_dir / presets / section_name / preset_name.json
     m_presets->save_current_preset(name, detach, save_to_project, nullptr);
+    if (plater != nullptr)
+        plater->jump_from_kept_printer(curr_preset_name, kept_changes, true);
+    // Saved preset may complete a slot.
+    if (Plater* returned = wxGetApp().plater())
+        returned->activate_returned_presets();
 
     //BBS create new settings
     new_preset = m_presets->find_preset(name, false, true);
@@ -8520,6 +8564,12 @@ void Tab::delete_preset()
     // Select will handle of the preset dependencies, of saving & closing the depending profiles, and
     // finally of deleting the preset.
     this->select_preset("", true);
+    // Plates join the successor's slot after preset cleanup.
+    if (Plater* plater = wxGetApp().plater(); m_type == Preset::TYPE_PRINTER && plater != nullptr && plater->has_plate_printers())
+        wxGetApp().CallAfter([name = current_preset.name, successor = m_presets->get_selected_preset_name()]() {
+            if (Plater* current = wxGetApp().plater())
+                current->merge_deleted_printer_plates(name, successor);
+        });
 
     BOOST_LOG_TRIVIAL(info) << boost::format("delete preset finished");
 }

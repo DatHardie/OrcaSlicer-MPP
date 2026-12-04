@@ -7106,6 +7106,8 @@ bool GUI_App::reload_settings()
             PresetSnapshot print_snap    = snapshot_collection(preset_bundle->prints);
             PresetSnapshot filament_snap = snapshot_collection(preset_bundle->filaments);
             PresetSnapshot printer_snap  = snapshot_collection(preset_bundle->printers);
+            // For the slot of a replaced printer.
+            const std::vector<std::string> kept_filaments = preset_bundle->filament_presets;
 
             // Check the user presets for any system vendors that need to be installed
             for (auto data : user_presets) {
@@ -7146,6 +7148,9 @@ bool GUI_App::reload_settings()
             restore_snapshot(preset_bundle->prints, print_snap, "print");
             restore_snapshot(preset_bundle->filaments, filament_snap, "filament");
             restore_snapshot(preset_bundle->printers, printer_snap, "printer");
+            // A replaced printer stays with its plates.
+            if (plater_ != nullptr)
+                plater_->jump_from_kept_printer(printer_snap.name, DynamicPrintConfig(), false, print_snap.name, kept_filaments);
 
             // Orca: settings changed, refresh ui to reflect the new preset values
             mainframe->update_side_preset_ui();
@@ -7254,12 +7259,19 @@ void GUI_App::check_legacy_user_filament_presets(bool by_user)
 void GUI_App::remove_user_presets()
 {
     if (preset_bundle && m_agent) {
+        // A replaced printer stays with its plates.
+        const std::string              kept_printer   = preset_bundle->printers.get_selected_preset_name();
+        const std::string              kept_print     = preset_bundle->prints.get_selected_preset_name();
+        const std::vector<std::string> kept_filaments = preset_bundle->filament_presets;
         preset_bundle->remove_users_preset(*app_config);
 
         // Not remove user preset cache
         //std::string user_id = m_agent->get_user_id();
         //preset_bundle->remove_user_presets_directory(user_id);
 
+        // Jump first: Orca then loads the target slot.
+        if (plater_ != nullptr)
+            plater_->jump_from_kept_printer(kept_printer, DynamicPrintConfig(), false, kept_print, kept_filaments);
         //update ui
         mainframe->update_side_preset_ui();
     }
@@ -9309,11 +9321,18 @@ bool GUI_App::check_and_save_current_preset_changes(const wxString& caption, con
 
         if (dlg.save_preset())  // save selected changes
         {
+            // Saved as another slot's printer: its plates.
+            const std::string kept_printer = preset_bundle->printers.get_selected_preset_name();
             //BBS: add project embedded preset relate logic
             for (const UnsavedChangesDialog::PresetData& nt : dlg.get_names_and_types())
                 preset_bundle->save_changes_for_preset(nt.name, nt.type, dlg.get_unselected_options(nt.type), nt.save_to_project);
             //for (const std::pair<std::string, Preset::Type>& nt : dlg.get_names_and_types())
             //    preset_bundle->save_changes_for_preset(nt.first, nt.second, dlg.get_unselected_options(nt.second));
+            if (plater_ != nullptr) {
+                plater_->jump_from_kept_printer(kept_printer, DynamicPrintConfig(), true);
+                // Saved presets may complete a slot.
+                plater_->activate_returned_presets();
+            }
 
             load_current_presets(false);
 

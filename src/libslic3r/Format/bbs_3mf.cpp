@@ -1170,6 +1170,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         bool m_load_model = false;
         bool m_load_aux = false;
         bool m_load_config = false;
+        bool m_multi_printer = false;
         // backup & restore
         bool m_load_restore = false;
         std::string m_backup_path;
@@ -1277,6 +1278,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         // add backup & restore logic
         bool _load_model_from_file(std::string filename, Model& model, PlateDataPtrs& plate_data_list, std::vector<Preset*>& project_presets, DynamicPrintConfig& config, ConfigSubstitutionContext& config_substitutions, Import3mfProgressFn proFn = nullptr,
             BBLProject* project = nullptr, int plate_id = 0);
+        // Filament counts of objects of inactive printers.
+        std::map<const ModelObject*, int> _inactive_printer_filaments(const std::string& printer_slots, const DynamicPrintConfig& config) const;
 
         // A minimal published 3MF carries no slicer tags (any tag would make old receivers show
         // a baked-in, wrong "old version" popup on their geometry-only fallback), so it
@@ -1495,6 +1498,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         m_load_aux = strategy & LoadStrategy::LoadAuxiliary;
         m_load_restore = strategy & LoadStrategy::Restore;
         m_load_config = strategy & LoadStrategy::LoadConfig;
+        m_multi_printer = strategy & LoadStrategy::MultiPrinter;
         m_model = &model;
         m_unit_factor = 1.0f;
         m_curr_object = nullptr;
@@ -2386,8 +2390,14 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         }
 
         const ConfigOptionStrings* filament_ids_opt = config.option<ConfigOptionStrings>("filament_settings_id");
-        int max_filament_id = filament_ids_opt ? filament_ids_opt->size() : std::numeric_limits<int>::max();
+        int project_max_filament_id = filament_ids_opt ? filament_ids_opt->size() : std::numeric_limits<int>::max();
+        // Without filament ids nothing is capped.
+        const std::map<const ModelObject*, int> own_max_filament_ids =
+            filament_ids_opt ? _inactive_printer_filaments(model.printer_slots, config) : std::map<const ModelObject*, int>();
         for (ModelObject* mo : m_model->objects) {
+            // Objects of inactive printers: their printer's filaments.
+            const auto own_max_filament_id = own_max_filament_ids.find(mo);
+            int max_filament_id = own_max_filament_id != own_max_filament_ids.end() ? own_max_filament_id->second : project_max_filament_id;
             const ConfigOptionInt* extruder_opt = dynamic_cast<const ConfigOptionInt*>(mo->config.option("extruder"));
             int extruder_id = 0;
             if (extruder_opt != nullptr)
@@ -2537,6 +2547,96 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         }
 
         return true;
+    }
+
+    // Empty unless the GUI restores the printers.
+    std::map<const ModelObject*, int> _BBS_3MF_Importer::_inactive_printer_filaments(const std::string& printer_slots,
+                                                                                    const DynamicPrintConfig& config) const
+    {
+        std::map<const ModelObject*, int> own;
+        // Without project bed the GUI may drop slots.
+        if (!m_multi_printer || printer_slots.empty() || config.option<ConfigOptionPoints>("printable_area") == nullptr ||
+            config.option<ConfigOptionFloat>("printable_height") == nullptr)
+            return own;
+        // Checks as printer_slots_from_json in PartPlate.cpp.
+        const nlohmann::json in           = nlohmann::json::parse(printer_slots, nullptr, false);
+        const auto           json_version = in.find("version");
+        const auto           active       = in.find("active_slot");
+        const auto           slots        = in.find("slots");
+        const auto           project      = in.find("project_printer");
+        if (!in.is_object() || json_version == in.end() || !json_version->is_number_integer() || json_version->get<int>() != 1 ||
+            active == in.end() || !active->is_number_integer() || slots == in.end() || !slots->is_array() || project == in.end())
+            return own;
+        const int slot_count  = int(slots->size());
+        const int active_slot = active->get<int>();
+        if (active_slot < -1 || active_slot >= slot_count)
+            return own;
+        // As slot_from_json and config_from_json there.
+        auto valid = [](const nlohmann::json& entry) {
+            if (!entry.is_object())
+                return false;
+            for (const char* key : {"printer", "print", "changed_filament"}) {
+                const auto text = entry.find(key);
+                if (text == entry.end() || !text->is_string())
+                    return false;
+            }
+            const auto filaments = entry.find("filaments");
+            if (filaments == entry.end() || !filaments->is_array())
+                return false;
+            for (const nlohmann::json& name : *filaments)
+                if (!name.is_string())
+                    return false;
+            for (const char* key : {"printer_changes", "print_changes", "filament_changes", "project"}) {
+                const nlohmann::json values = entry.value(key, nlohmann::json::object());
+                if (!values.is_object())
+                    return false;
+                std::map<std::string, std::string> texts;
+                for (auto it = values.begin(); it != values.end(); ++it) {
+                    if (!it.value().is_string())
+                        return false;
+                    texts[it.key()] = it.value().get<std::string>();
+                }
+                DynamicPrintConfig probe;
+                try {
+                    probe.load_string_map(texts, ForwardCompatibilitySubstitutionRule::EnableSilent);
+                } catch (const std::exception&) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        // Index slot + 1; value 0: as active.
+        std::vector<int> counts;
+        for (int slot = -1; slot < slot_count; ++slot) {
+            const nlohmann::json& entry = slot < 0 ? *project : (*slots)[size_t(slot)];
+            if (!valid(entry))
+                return own;
+            const bool named = !entry.at("printer").get<std::string>().empty();
+            if (slot >= 0 && !named)
+                return own;
+            // Unnamed project printer keeps the active filaments.
+            counts.push_back(slot != active_slot && named ? int(entry.at("filaments").size()) : 0);
+        }
+        std::set<const ModelObject*> on_active;
+        for (const auto& plate : m_plater_data) {
+            // Other values mean the project printer.
+            const int slot  = plate.second->printer_slot >= 0 && plate.second->printer_slot < slot_count ? plate.second->printer_slot : -1;
+            const int count = counts[slot + 1];
+            for (const auto& instance : plate.second->obj_inst_map) {
+                const auto path   = m_index_paths.find(instance.first);
+                const auto object = path != m_index_paths.end() ? m_objects.find(Id(path->second, instance.first)) : m_objects.end();
+                if (object == m_objects.end() || object->second >= int(m_model->objects.size()))
+                    continue;
+                const ModelObject* mo = m_model->objects[object->second];
+                if (count > 0 && on_active.count(mo) == 0) {
+                    own[mo] = std::max(own[mo], count);
+                } else {
+                    on_active.insert(mo);
+                    own.erase(mo);
+                }
+            }
+        }
+        return own;
     }
 
     bool _BBS_3MF_Importer::_is_svg_shape_file(const std::string &name) const { 

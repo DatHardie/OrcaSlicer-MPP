@@ -3357,6 +3357,9 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
 
     // BBS: normalize painting data with current filament count
     for (unsigned int obj_idx = 0; obj_idx < (unsigned int)m_model->objects.size(); ++obj_idx) {
+        // Other printers' objects keep their filaments.
+        if (wxGetApp().plater()->keeps_object_values(int(obj_idx)))
+            continue;
         const ModelObject& model_object = *m_model->objects[obj_idx];
         for (int volume_idx = 0; volume_idx < (int)model_object.volumes.size(); ++volume_idx) {
             ModelVolume& model_volume = *model_object.volumes[volume_idx];
@@ -3689,7 +3692,8 @@ void GLCanvas3D::reload_scene(bool refresh_immediately, bool force_full_scene_re
                 // filament count, so redo its clamp here on every reload — unconditionally: a
                 // paint-triggered reload can arrive before the background process invalidates
                 // psWipeTower, so gating on it would skip the clamp exactly when it is needed.
-                {
+                // Other printers' towers keep their place.
+                if (!wxGetApp().plater()->keeps_plate_values(*part_plate)) {
                     Vec3d clamped_pos, clamped_size;
                     WipeTowerRelocation relocation;
                     part_plate->estimate_wipe_tower_polygon(full_config, plate_id, clamped_pos, clamped_size, 0, false, &relocation);
@@ -9064,6 +9068,9 @@ void GLCanvas3D::_render_bed(const Transform3d& view_matrix, const Transform3d& 
         // With the other plates hidden, the axes go to the current plate as in Preview.
         m_bed.set_axes_mode(m_main_toolbar.is_enabled() && !_hides_inactive_plates());
     }
+    // Unloaded plates draw no printer model.
+    if (!m_design_canvas && wxGetApp().plater()->current_plate_unloaded())
+        bottom = true;
     m_bed.render(*this, view_matrix, projection_matrix, bottom, scale_factor, show_axes);
 }
 
@@ -10642,8 +10649,16 @@ void GLCanvas3D::_render_imgui_select_plate_toolbar()
                 gcode_result_valid = false;
             }
         }
+        // Other printers' plates use other filaments.
+        std::vector<const GCodeProcessorResult*> stats_results;
+        for (PartPlate* plate : plate_list.get_nonempty_plate_list())
+            if (!wxGetApp().plater()->keeps_plate_values(*plate))
+                stats_results.push_back(plate->get_slice_result());
+        // Switching, or no active printer plate: skip.
+        if (stats_results.empty() && wxGetApp().plater()->multi_printer_enabled())
+            gcode_result_valid = false;
         if (all_plates_stats_item->selected && all_plates_stats_item->slice_state == IMToolbarItem::SliceState::SLICED && gcode_result_valid) {
-            m_gcode_viewer.render_all_plates_stats(plate_list.get_nonempty_plates_slice_results());
+            m_gcode_viewer.render_all_plates_stats(stats_results);
             m_render_preview = false;
         }
         else{
@@ -10776,7 +10791,11 @@ void GLCanvas3D::_render_imgui_select_plate_toolbar()
                     all_plates_stats_item->selected = true;
                     wxGetApp().plater()->update(true, true);
                     wxCommandEvent evt = wxCommandEvent(EVT_GLTOOLBAR_SLICE_ALL);
-                    wxPostEvent(wxGetApp().plater(), evt);
+                    // All sliced: active printer's statistics, no reslice.
+                    if (!wxGetApp().plater()->has_plate_printers() || all_plates_stats_item->slice_state != IMToolbarItem::SliceState::SLICED)
+                        wxPostEvent(wxGetApp().plater(), evt);
+                    else
+                        request_extra_frame();
                 }
             }
         }

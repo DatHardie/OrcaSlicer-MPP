@@ -366,6 +366,19 @@ public:
     bool multi_printer_enabled() const;
     // Some plates use their own printer.
     bool has_plate_printers() const;
+    // Slot whose presets are loaded.
+    int active_printer_slot() const;
+    // A printer change keeps other printers' values.
+    bool keeps_plate_values(const PartPlate& plate) const;
+    bool keeps_object_values(int object_index) const;
+    // Plate of a printer with missing presets.
+    bool print_all_skips_plate(const PartPlate& plate) const;
+    // Its printer slot is not loaded.
+    bool current_plate_unloaded() const;
+    // Presets back: the selected plate loads.
+    void activate_returned_presets();
+    // Disabled while an unloaded plate is selected.
+    static void lock_while_plate_unloaded(wxWindow* window, std::function<bool()> applies = {});
     // A printer of the project and its plates.
     struct ProjectPrinter
     {
@@ -380,9 +393,18 @@ public:
     std::vector<ProjectPrinter> project_printers() const;
     // New plate for the printer, -1 on failure.
     int  add_printer_plate(const std::string& printer);
-    // Its plates go back to the project printer.
-    bool remove_printer(int slot);
+    // Its plates go to slot to (-1: project).
+    bool remove_printer(int slot, int to = -1);
+    // Deleted printer's plates join the successor's slot.
+    void merge_deleted_printer_plates(const std::string& deleted, const std::string& successor);
     void select_printer_plates(int slot);
+    // True if handled; check the selected printer.
+    bool jump_to_printer_plates(const std::string& printer);
+    // Active slot keeps kept; selection jumps.
+    void jump_from_kept_printer(const std::string& kept, DynamicPrintConfig changes, bool saved,
+                                const std::string& kept_print = {}, const std::vector<std::string>& kept_filaments = {},
+                                const DynamicPrintConfig& print_changes = {}, const DynamicPrintConfig& filament_changes = {},
+                                bool apply_tab_caches = false);
     void normalize_bed_types(bool printer_setting_changed);
     int  save_project_if_dirty(const wxString& reason);
     void reset_project_dirty_after_save();

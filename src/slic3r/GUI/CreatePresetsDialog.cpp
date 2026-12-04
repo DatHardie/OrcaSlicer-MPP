@@ -3016,7 +3016,15 @@ wxWindow *CreatePrinterPresetDialog::create_page2_dialog_buttons(wxWindow *paren
         catch (...) {
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " bisic info is not rewritten, may be printer_model, printer_variant, or nozzle_diameter";
         }
+        // Another slot's printer: saved for its plates.
+        Plater*            plater = wxGetApp().plater();
+        const std::string  kept   = preset_bundle->printers.get_edited_preset().name;
+        DynamicPrintConfig kept_changes;
+        if (plater != nullptr && plater->has_plate_printers() && preset_bundle->printers.current_is_dirty())
+            kept_changes.apply_only(preset_bundle->printers.get_edited_preset().config, preset_bundle->printers.current_dirty_options());
         preset_bundle->printers.save_current_preset(printer_preset_name, true, false, m_printer_preset);
+        if (plater != nullptr)
+            plater->jump_from_kept_printer(kept, kept_changes, true);
         preset_bundle->update_compatible(PresetSelectCompatibleType::Always);
         EndModal(wxID_OK);
 
@@ -3464,6 +3472,11 @@ bool CreatePrinterPresetDialog::validate_input_valid()
                               , wxString(SLIC3R_APP_FULL_NAME) + " - " + _L("Info")
                               , wxYES | wxYES_DEFAULT | wxNO | wxCENTRE);
             if (dlg.ShowModal() == wxID_YES){
+                // Another slot's printer: jump to its plates.
+                if (Plater* plater = wxGetApp().plater(); plater != nullptr && plater->jump_to_printer_plates(preset->name)) {
+                    EndModal(wxID_CANCEL);
+                    return false;
+                }
                 auto bundle = wxGetApp().preset_bundle;
                 bundle->printers.select_preset_by_name(preset->name, true);
                 bundle->update_compatible(PresetSelectCompatibleType::Always);

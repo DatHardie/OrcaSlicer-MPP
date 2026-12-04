@@ -1276,7 +1276,7 @@ bool PartPlate::has_imex_multimaterial_conflict() const
     // slice goes through anyway. Delegates to imex_multicolor_block_reason() so
     // both paths share one source of truth.
     auto* pb = wxGetApp().preset_bundle;
-    if (!pb) return false;
+    if (!pb || other_printer()) return false;
     const DynamicPrintConfig& printer_cfg = pb->printers.get_edited_preset().config;
     auto* is_imex_opt = printer_cfg.option<ConfigOptionBool>("is_imex");
     if (!is_imex_opt || !is_imex_opt->value) return false;
@@ -2524,7 +2524,9 @@ void PartPlate::render_height_limit(PartPlate::HeightLimitMode mode)
 	// Orca: a prime tower compacted by "No sparse layers" drags the nozzle back down to the plate on
 	// every toolchange, so the rod and the lid limit how tall a neighbouring object may be exactly as
 	// they do in sequential printing. The reference lines are just as useful there.
-	const bool relevant_for_print_mode = m_print && (m_print->config().print_sequence == PrintSequence::ByObject ||
+	// Unloaded plates: their print has no config.
+	const bool relevant_for_print_mode = other_printer() ? get_real_print_seq() == PrintSequence::ByObject :
+	                                     m_print && (m_print->config().print_sequence == PrintSequence::ByObject ||
 	                                                 (m_print->config().print_sequence == PrintSequence::ByLayer &&
 	                                                  wipe_tower_sparse_layers_skipped(m_print->config()) && m_print->has_wipe_tower()));
 	if (relevant_for_print_mode && mode != HEIGHT_LIMIT_NONE)
@@ -2649,7 +2651,8 @@ void PartPlate::render_icons(bool bottom, bool only_name, int hover_id)
 
             PresetBundle* preset = wxGetApp().preset_bundle;
             bool dual_bbl = (preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
-            if (dual_bbl) {
+            // Active presets do not describe other printers.
+            if (dual_bbl && !other_printer()) {
                 if (hover_id == PLATE_FILAMENT_MAP_ID){
                     render_icon_texture(m_plate_filament_map_icon.model, m_partplate_list->m_plate_set_filament_map_hovered_texture);
                     set_hover_tooltip(_u8L("Filament grouping"));
@@ -2674,7 +2677,7 @@ void PartPlate::render_icons(bool bottom, bool only_name, int hover_id)
             {
                 PresetBundle* pb = wxGetApp().preset_bundle;
                 auto* is_imex_opt = pb ? pb->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex") : nullptr;
-                if (is_imex_opt && is_imex_opt->value) {
+                if (is_imex_opt && is_imex_opt->value && !other_printer()) {
                     // The icon shows the mode the plate slices as, the one its ghosts follow.
                     std::string  active_tools;
                     int          primary_phys = -1;
@@ -3047,13 +3050,14 @@ void PartPlate::register_raycasters_for_picking(GLCanvas3D &canvas)
     // Only register filament map button for H2D (dual-extruder Bambu Lab) printers
     PresetBundle* preset = wxGetApp().preset_bundle;
     bool dual_bbl = (preset && preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
-    if (dual_bbl)
+    // Active presets do not describe other printers.
+    if (dual_bbl && !other_printer())
         register_model_for_picking(canvas, m_plate_filament_map_icon, picking_id_component(PLATE_FILAMENT_MAP_ID));
 
     // Register IDEX/IQEX mode icon only when IDEX/IQEX is active and geometry is initialized.
     if (preset) {
         auto* is_imex_opt = preset->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex");
-        if (is_imex_opt && is_imex_opt->value && m_imex_mode_icon.mesh_raycaster)
+        if (is_imex_opt && is_imex_opt->value && m_imex_mode_icon.mesh_raycaster && !other_printer())
             register_model_for_picking(canvas, m_imex_mode_icon, picking_id_component(PLATE_IMEX_MODE_ID));
     }
 }
@@ -4553,7 +4557,8 @@ bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* boundi
 	if (plate_box.contains(instance_box))
 	{
         outside = false;
-        const DynamicPrintConfig *config = m_plater != nullptr ? m_plater->config() : nullptr;
+        // Other printers' plates use their own exclude areas.
+        const DynamicPrintConfig *config = m_plater != nullptr && !other_printer() ? m_plater->config() : nullptr;
         bool checked_config_regions = false;
         if (config != nullptr) {
             const std::vector<std::vector<BedExcludeRegion>> regions_by_extruder =
@@ -4610,7 +4615,7 @@ bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* boundi
     // Block objects that overlap secondary (copy/mirror) zones or the carriage
     // danger strip at the primary zone boundary.  Reuses the existing
     // outside=true → instance_outside_set → update_states() → blocks slicing path.
-    if (!outside && (!m_imex_secondary_zone_boxes.empty() || !m_imex_collision_zones.empty()) &&
+    if (!outside && !other_printer() && (!m_imex_secondary_zone_boxes.empty() || !m_imex_collision_zones.empty()) &&
         imex_hull_violates(get_instance_hull()))
         outside = true;
 
@@ -5366,7 +5371,9 @@ void PartPlate::render(const Transform3d& view_matrix, const Transform3d& projec
                 }
                 render_wrapping_detection_area(force_background_color);
             }
-            render_exclusion_volume_previews(force_background_color);
+            // Active presets do not describe other printers.
+            if (!other_printer())
+                render_exclusion_volume_previews(force_background_color);
         }
 
         render_height_limit(mode);
@@ -5386,7 +5393,8 @@ void PartPlate::render(const Transform3d& view_matrix, const Transform3d& projec
         glsafe(::glDepthMask(GL_TRUE));
     }
 
-    if (!hide_chrome && !bottom && m_selected && !force_background_color) {
+    // The logo belongs to the active printer.
+    if (!hide_chrome && !bottom && m_selected && !force_background_color && !other_printer()) {
         if (m_partplate_list)
             render_logo(bottom, m_partplate_list->render_cali_logo && render_cali);
         else
@@ -5683,8 +5691,16 @@ void PartPlate::set_other_layers_print_sequence(const std::vector<LayerPrintSequ
 		m_config.set_key_value("other_layers_print_sequence_nums", new ConfigOptionInt(sequence_nums));
 }
 
+bool PartPlate::other_printer() const
+{
+	return m_plater != nullptr && m_printer_bed.slot != m_plater->active_printer_slot();
+}
+
 void PartPlate::update_first_layer_print_sequence(size_t filament_nums)
 {
+	// Other printers' plates keep their order.
+	if (m_plater != nullptr && m_plater->keeps_plate_values(*this))
+		return;
 	auto other_layers_seqs = get_other_layers_print_sequence();
 	if (!other_layers_seqs.empty()) {
 		bool need_update_data = false;
@@ -6600,7 +6616,7 @@ int PartPlateList::create_plate(bool adjust_position)
 	int old_cols = compute_colum_count(new_index);
 	// Orca: Rebuild plate membership before moving instances during a grid reflow.
 	const bool rows = has_printer_beds();
-	if (adjust_position && (old_cols != cols || rows))
+	if (adjust_position && old_cols != cols)
 		reload_all_objects();
 
 	origin = compute_origin(new_index, cols);
@@ -6891,6 +6907,9 @@ bool PartPlateList::check_all_plate_local_bed_type(const std::vector<BedType> &c
     bool        is_ok        = true;
     for (int i = 0; i < m_plate_list.size(); i++) {
         PartPlate *plate = m_plate_list[i];
+        // Other printers' plates keep their bed types.
+        if (m_plater && plate->printer_bed().slot != m_plater->active_printer_slot())
+            continue;
         if (plate->config()  && plate->config()->has(bed_type_key)) {
             BedType bed_type = plate->config()->opt_enum<BedType>(bed_type_key);
             if (bed_type == BedType::btDefault)
@@ -7161,7 +7180,8 @@ bool PartPlateList::set_plate_printer_bed(int index, PlatePrinterBed bed)
 	if (!bed.assigned())
 		bed = PlatePrinterBed{};
 
-	reload_all_objects();
+	// Other plates keep their slice results.
+	reload_all_objects(false, index);
 	m_plate_list[index]->m_printer_bed = std::move(bed);
 	apply_printer_beds(true);
 	return true;
@@ -7186,16 +7206,44 @@ bool PartPlateList::set_slot_printer_bed(int slot, PlatePrinterBed bed)
 	}
 	if (!changed)
 		return true;
+	// Other printers' plates keep their results.
 	if (moved)
-		reload_all_objects();
+		reload_all_objects(false, first_plate_of_slot(slot));
 	for (PartPlate* plate : m_plate_list)
 		if (plate->m_printer_bed.slot == slot) {
 			plate->m_printer_bed = bed;
 			if (!moved)
 				set_plate_shape(*plate, compute_shape_position(plate->get_index(), m_plate_cols));
+			else
+				plate->update_slice_result_valid_state(false);
 		}
 	if (moved)
 		apply_printer_beds(true);
+	return true;
+}
+
+bool PartPlateList::set_project_printer_size(int width, int depth, double height)
+{
+	if (m_plate_width == width && m_plate_depth == depth && m_plate_height == height)
+		return false;
+	m_plate_width  = width;
+	m_plate_depth  = depth;
+	m_plate_height = height;
+	// Project plates keep objects, like reset_size.
+	for (PartPlate* plate : m_plate_list)
+		if (!plate->m_printer_bed.assigned()) {
+			Vec3d origin = compute_origin(plate->get_index(), m_plate_cols);
+			plate->set_pos_and_size(origin, width, depth, height, false);
+			if (m_plater)
+				set_default_wipe_tower_pos_for_plate(plate->get_index());
+		}
+	Vec3d origin = compute_origin_for_unprintable();
+	unprintable_plate.set_pos_and_size(origin, width, depth, height, false, false);
+	// Other printers' plates keep towers and results.
+	const int first = first_plate_of_slot(-1);
+	// Past-the-end index keeps every plate's result.
+	reload_all_objects(false, first >= 0 ? first : int(m_plate_list.size()));
+	apply_printer_beds(true);
 	return true;
 }
 
@@ -7225,10 +7273,52 @@ int PartPlateList::first_plate_of_slot(int slot) const
 	return -1;
 }
 
+int PartPlateList::first_plate_of_printer(const std::string& printer, int except_slot)
+{
+	if (printer.empty())
+		return -1;
+	for (size_t i = 0; i < m_plate_list.size(); ++i) {
+		const int          slot  = m_plate_list[i]->m_printer_bed.slot;
+		const PrinterSlot* owner = printer_slot(slot);
+		if (slot != except_slot && owner != nullptr && owner->printer == printer)
+			return int(i);
+	}
+	return -1;
+}
+
 int PartPlateList::plate_count_of_slot(int slot) const
 {
 	return int(std::count_if(m_plate_list.begin(), m_plate_list.end(),
 		[slot](const PartPlate* plate) { return plate->m_printer_bed.slot == slot; }));
+}
+
+bool PartPlateList::plate_needs_printer(int index) const
+{
+	if (index < 0 || index >= int(m_plate_list.size()))
+		return false;
+	PartPlate* plate = m_plate_list[index];
+	return !plate->empty() || plate->is_slice_result_valid();
+}
+
+std::vector<int> PartPlateList::gcode_plate_slots() const
+{
+	std::vector<int> slots;
+	for (const PartPlate* plate : m_plate_list)
+		if (!plate->m_gcode_path_from_3mf.empty())
+			slots.push_back(plate->m_printer_bed.slot);
+	return slots;
+}
+
+std::vector<int> PartPlateList::slots_missing_preset(int                                                          active_slot,
+                                                     const std::function<bool(Preset::Type, const std::string&)>& available) const
+{
+	std::vector<int> slots;
+	for (int slot = -1; slot < int(m_printer_slots.size()); ++slot) {
+		const PrinterSlot& record = slot < 0 ? m_project_printer : m_printer_slots[slot];
+		if (slot != active_slot && first_plate_of_slot(slot) >= 0 && missing_slot_preset(record, available))
+			slots.push_back(slot);
+	}
+	return slots;
 }
 
 bool PartPlateList::can_delete_plate(int index) const
@@ -7237,14 +7327,20 @@ bool PartPlateList::can_delete_plate(int index) const
 	       plate_count_of_slot(m_plate_list[index]->m_printer_bed.slot) > 1;
 }
 
-bool PartPlateList::clear_slot_printer_beds(int slot)
+bool PartPlateList::clear_slot_printer_beds(int slot, int to)
 {
-	if (slot < 0 || first_plate_of_slot(slot) < 0)
+	const int target = first_plate_of_slot(to);
+	if (slot < 0 || slot == to || first_plate_of_slot(slot) < 0 || (to != -1 && target < 0))
 		return false;
-	reload_all_objects();
+	// The target's bed; the project printer has none.
+	const PlatePrinterBed bed = to == -1 ? PlatePrinterBed{} : m_plate_list[target]->m_printer_bed;
+	// Other printers' plates keep their results.
+	reload_all_objects(false, first_plate_of_slot(slot));
 	for (PartPlate* plate : m_plate_list)
-		if (plate->m_printer_bed.slot == slot)
-			plate->m_printer_bed = PlatePrinterBed{};
+		if (plate->m_printer_bed.slot == slot) {
+			plate->m_printer_bed = bed;
+			plate->update_slice_result_valid_state(false);
+		}
 	apply_printer_beds(true);
 	return true;
 }
@@ -8420,11 +8516,13 @@ bool PartPlateList::is_all_slice_results_valid() const
 }
 
 //check whether all plates's slice result valid for print
-bool PartPlateList::is_all_slice_results_ready_for_print() const
+bool PartPlateList::is_all_slice_results_ready_for_print(const std::function<bool(const PartPlate&)>& skip) const
 {
     bool res = false;
 
     for (unsigned int i = 0; i < (unsigned int) m_plate_list.size(); ++i) {
+        if (skip && skip(*m_plate_list[i]))
+            continue;
         if (!m_plate_list[i]->empty()) {
             if (m_plate_list[i]->is_all_instances_unprintable()) {
 				continue;
@@ -8928,7 +9026,7 @@ int PartPlateList::load_from_3mf_structure(PlateDataPtrs& plate_data_list, int f
 }
 
 //load gcode files
-int PartPlateList::load_gcode_files()
+int PartPlateList::load_gcode_files(std::optional<int> slot)
 {
 	int ret = 0;
 
@@ -8938,6 +9036,9 @@ int PartPlateList::load_gcode_files()
 
 	for (unsigned int i = 0; i < (unsigned int)m_plate_list.size(); ++i)
 	{
+		// Only plates of the given printer.
+		if (slot && m_plate_list[i]->m_printer_bed.slot != *slot)
+			continue;
 		if (!m_plate_list[i]->m_gcode_path_from_3mf.empty()) {
 			//the same as plater::priv::update_print_volume_state();
 			//BoundingBoxf3   print_volume = m_plate_list[i]->get_bounding_box(false);
@@ -9428,6 +9529,9 @@ void PartPlateList::refresh_imex_icons()
 void PartPlateList::on_extruder_count_changed(int extruder_count)
 {
     for (unsigned int i = 0; i < (unsigned int) m_plate_list.size(); ++i) {
+        // Other printers' plates keep their grouping.
+        if (m_plater != nullptr && m_plater->keeps_plate_values(*m_plate_list[i]))
+            continue;
         m_plate_list[i]->on_extruder_count_changed(extruder_count);
     }
     BOOST_LOG_TRIVIAL(info) << boost::format("%1%: extruder_count=%2%")% __FUNCTION__ %extruder_count;
@@ -9438,6 +9542,9 @@ void PartPlateList::set_filament_count(int filament_count)
     m_filament_count = filament_count;
     for (unsigned int i = 0; i < (unsigned int)m_plate_list.size(); ++i)
     {
+        // Other printers' plates keep their maps.
+        if (m_plater != nullptr && m_plater->keeps_plate_values(*m_plate_list[i]))
+            continue;
         m_plate_list[i]->set_filament_count(filament_count);
     }
     BOOST_LOG_TRIVIAL(info) << boost::format("%1%: filament_count=%2%")% __FUNCTION__ %filament_count;
@@ -9448,6 +9555,9 @@ void PartPlateList::on_filament_added(int filament_count)
     m_filament_count++;
     for (unsigned int i = 0; i < (unsigned int)m_plate_list.size(); ++i)
     {
+        // Other printers' plates keep their filaments.
+        if (m_plater != nullptr && m_plater->keeps_plate_values(*m_plate_list[i]))
+            continue;
         m_plate_list[i]->on_filament_added();
     }
     BOOST_LOG_TRIVIAL(info) << boost::format("%1%: filament_count=%2%")% __FUNCTION__ %filament_count;
@@ -9458,6 +9568,9 @@ void PartPlateList::on_filament_deleted(int filament_count, int filament_id)
     m_filament_count--;
     for (unsigned int i = 0; i < (unsigned int)m_plate_list.size(); ++i)
     {
+        // Other printers' plates keep their filaments.
+        if (m_plater != nullptr && m_plater->keeps_plate_values(*m_plate_list[i]))
+            continue;
         m_plate_list[i]->on_filament_deleted(filament_count, filament_id);
     }
     BOOST_LOG_TRIVIAL(info) << boost::format("%1%: filament_count=%2%, filament_id=%3%")% __FUNCTION__ %filament_count %filament_id;
@@ -9502,7 +9615,8 @@ nlohmann::json slot_to_json(const PrinterSlot& slot)
 	        {"changed_filament", slot.changed_filament},
 	        {"printer_changes", config_to_json(slot.printer_changes)},
 	        {"print_changes", config_to_json(slot.print_changes)},
-	        {"filament_changes", config_to_json(slot.filament_changes)}};
+	        {"filament_changes", config_to_json(slot.filament_changes)},
+	        {"project", config_to_json(slot.project)}};
 }
 
 bool slot_from_json(const nlohmann::json& in, PrinterSlot& slot)
@@ -9527,7 +9641,8 @@ bool slot_from_json(const nlohmann::json& in, PrinterSlot& slot)
 	}
 	return config_from_json(in.value("printer_changes", nlohmann::json::object()), slot.printer_changes) &&
 	       config_from_json(in.value("print_changes", nlohmann::json::object()), slot.print_changes) &&
-	       config_from_json(in.value("filament_changes", nlohmann::json::object()), slot.filament_changes);
+	       config_from_json(in.value("filament_changes", nlohmann::json::object()), slot.filament_changes) &&
+	       config_from_json(in.value("project", nlohmann::json::object()), slot.project);
 }
 
 } // namespace
@@ -9561,6 +9676,80 @@ std::optional<PrinterSlotsData> select_saved_printer_slots(const std::vector<Pri
 	if (auto it = saved_index.find(active_slot); it != saved_index.end())
 		data.active_slot = it->second;
 	return data;
+}
+
+// List as in Sidebar::reset_bed_type_combox_choices.
+std::vector<BedType> supported_bed_types(const std::vector<std::string>& not_supported)
+{
+    std::vector<BedType> bed_types;
+    int index = 0;
+    for (const std::string& item : print_config_def.get("curr_bed_type")->enum_labels) {
+        ++index;
+        if (std::find(not_supported.begin(), not_supported.end(), item) == not_supported.end())
+            bed_types.emplace_back(BedType(index));
+    }
+    return bed_types;
+}
+
+std::optional<MissingSlotPreset> missing_slot_preset(const PrinterSlot&                                       slot,
+                                                     const std::function<bool(Preset::Type, const std::string&)>& available)
+{
+	if (slot.printer.empty())
+		return std::nullopt;
+	if (!available(Preset::TYPE_PRINTER, slot.printer))
+		return MissingSlotPreset{Preset::TYPE_PRINTER, slot.printer};
+	if (!slot.print.empty() && !available(Preset::TYPE_PRINT, slot.print))
+		return MissingSlotPreset{Preset::TYPE_PRINT, slot.print};
+	for (const std::string& filament : slot.filaments)
+		if (!filament.empty() && !available(Preset::TYPE_FILAMENT, filament))
+			return MissingSlotPreset{Preset::TYPE_FILAMENT, filament};
+	return std::nullopt;
+}
+
+std::vector<int> plate_slot_order(const std::vector<int>& plate_slots, int active_slot)
+{
+	std::vector<int> order;
+	if (std::find(plate_slots.begin(), plate_slots.end(), active_slot) != plate_slots.end())
+		order.push_back(active_slot);
+	for (const int slot : plate_slots)
+		if (std::find(order.begin(), order.end(), slot) == order.end())
+			order.push_back(slot);
+	return order;
+}
+
+void store_slot_bed(PrinterSlot& slot, const PlatePrinterBed& bed)
+{
+	DynamicPrintConfig& project = slot.project;
+	project.set_key_value("printable_area", new ConfigOptionPoints(bed.shape));
+	project.set_key_value("printable_height", new ConfigOptionFloat(bed.height));
+	project.set_key_value("bed_exclude_area", new ConfigOptionPoints(bed.exclude_areas));
+	project.set_key_value("extruder_printable_area", new ConfigOptionPointsGroups(bed.extruder_areas));
+	project.set_key_value("extruder_printable_height", new ConfigOptionFloatsNullable(bed.extruder_heights));
+}
+
+std::vector<ColorRGBA> filament_colours_of(const ConfigBase& config)
+{
+	std::vector<ColorRGBA> colours;
+	const auto* opt = config.option<ConfigOptionStrings>("filament_colour");
+	if (opt == nullptr || opt->values.empty() || !decode_colors(opt->values, colours))
+		return {};
+	return colours;
+}
+
+ColorRGBA plate_volume_colour(const ColorRGBA& shown, const std::vector<ColorRGBA>& active, const std::vector<ColorRGBA>& own,
+                              int filament_id)
+{
+	// As GLVolumeCollection::update_colors_by_extruder.
+	const auto pick = [filament_id](const std::vector<ColorRGBA>& colours) {
+		return colours[filament_id < 1 || filament_id > int(colours.size()) ? 0 : filament_id - 1];
+	};
+	if (own.empty())
+		return shown;
+	ColorRGBA colour = pick(own);
+	// Other alphas are display states.
+	if (active.empty() || shown.a() != pick(active).a())
+		colour.a(shown.a());
+	return colour;
 }
 
 std::string printer_slots_to_json(const PrinterSlotsData& data)

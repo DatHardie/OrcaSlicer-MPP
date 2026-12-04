@@ -72,7 +72,8 @@ void OrientJob::prepare_selection(std::vector<bool> obj_sel, bool only_one_plate
             if (!only_one_plate) {
                 int plate_index = plate_list.find_instance(oidx, inst_idx);
                 if ((plate_index >= 0)&&(plate_index < plate_list.get_plate_count())) {
-                    if (plate_list.is_locked(plate_index)) {
+                    // Other printers' plates count as locked.
+                    if (plate_list.is_locked(plate_index) || m_plater->keeps_plate_values(*plate_list.get_plate(plate_index))) {
                         if (selected) {
                             //selected_in_lock.emplace_back(std::move(om));
                             selected_is_locked = true;

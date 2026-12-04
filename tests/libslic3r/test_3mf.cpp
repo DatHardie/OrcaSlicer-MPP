@@ -691,6 +691,175 @@ TEST_CASE("Sliced plates of other printers keep their printer's slice info", "[3
     CHECK(stored.find(own_config ? R"(name="Cube_id_0_copy_0")" : R"(name="Cube")", second_plate) != std::string::npos);
 }
 
+TEST_CASE("Objects of inactive printers keep their printer's filaments on load", "[3mf]")
+{
+    // MK4 (1 filament) or Ender (3) active.
+    const int active_slot = GENERATE(1, -1);
+    // Files the GUI rejects cap like OrcaSlicer.
+    const std::string defect = GENERATE(as<std::string>{}, "", "no file", "not json", "array", "version", "version text",
+                                        "active_slot", "project_printer", "printer missing", "printer empty", "filaments",
+                                        "filament name", "changes", "project value", "no bed", "no height",
+                                        "no filament ids", "unnamed project printer");
+    const bool multi_printer = GENERATE(true, false);
+    INFO("active_slot " << active_slot << ", defect " << defect << ", option " << multi_printer);
+
+    // As store_printer_slots writes it.
+    auto printer = [](const std::string& name, size_t filaments, bool active) {
+        nlohmann::json project = nlohmann::json::object();
+        if (!active)
+            project = {{"curr_bed_type", "High Temp Plate"}, {"filament_colour", "#26A69A"}, {"flush_multiplier", "0.3"}};
+        return nlohmann::json{{"changed_filament", active ? "" : "Generic PLA"},
+                              {"filament_changes", nlohmann::json::object()},
+                              {"filaments", std::vector<std::string>(filaments, "Generic PLA")},
+                              {"print", "0.20mm Standard"},
+                              {"print_changes", nlohmann::json::object()},
+                              {"printer", name},
+                              {"printer_changes", nlohmann::json::object()},
+                              {"project", project}};
+    };
+    const nlohmann::json printers = nlohmann::json::array({printer("Voron 0.1", 2, false), printer("Prusa MK4", 1, active_slot == 1)});
+    nlohmann::json       data     = {{"active_slot", active_slot},
+                                     {"project_printer", printer("Ender 3 V2", 3, active_slot == -1)},
+                                     {"slots", printers},
+                                     {"version", 1}};
+    if (defect == "version")
+        data["version"] = 2;
+    else if (defect == "version text")
+        data["version"] = "1";
+    else if (defect == "active_slot")
+        data["active_slot"] = 2;
+    else if (defect == "project_printer")
+        data.erase("project_printer");
+    else if (defect == "printer missing")
+        data["slots"][1].erase("printer");
+    else if (defect == "printer empty")
+        data["slots"][0]["printer"] = "";
+    else if (defect == "filaments")
+        data["slots"][1]["filaments"] = "Generic PLA";
+    else if (defect == "filament name")
+        data["slots"][0]["filaments"][1] = 2;
+    else if (defect == "changes")
+        data["slots"][0]["print_changes"] = {{"layer_height", 0.3}};
+    else if (defect == "project value")
+        data["project_printer"]["project"] = {{"filament_map", "nil"}};
+    else if (defect == "unnamed project printer")
+        data["project_printer"]["printer"] = "";
+    std::string slots = data.dump(1);
+    if (defect == "no file")
+        slots.clear();
+    else if (defect == "not json")
+        slots = "not json";
+    else if (defect == "array")
+        slots = "[]";
+
+    Model model;
+    ScopedTemporaryDir backup_dir("orca_slot_filaments_src");
+    model.set_backup_path(backup_dir.string());
+    model.printer_slots = slots;
+    auto add = [&model](const std::string& name, int extruder, std::vector<int> parts, size_t instances) {
+        ModelObject* object = model.add_object();
+        object->name        = name;
+        object->config.set("extruder", extruder);
+        if (parts.empty())
+            parts.push_back(0);
+        for (const int part : parts) {
+            ModelVolume* volume = object->add_volume(make_cube(10., 10., 10.));
+            if (part > 0)
+                volume->config.set("extruder", part);
+        }
+        for (size_t i = 0; i < instances; ++i)
+            object->add_instance();
+    };
+    add("ender", 3, {}, 1);     // 0: project printer's plate
+    add("voron", 2, {3, 2}, 1); // 1: slot 0
+    add("mk4", 2, {}, 1);       // 2: slot 1
+    add("loose", 3, {}, 1);     // 3: no plate
+    add("shared", 3, {}, 2);    // 4: project printer and slot 1
+    add("both", 3, {}, 3);      // 5: slot 0, outside, slot 0
+    add("stray", 3, {}, 1);     // 6: slot outside the file
+
+    // The active printer's filaments.
+    DynamicPrintConfig cfg = DynamicPrintConfig::full_print_config();
+    cfg.set_key_value("filament_settings_id", new ConfigOptionStrings(std::vector<std::string>(active_slot == 1 ? 1 : 3, "Generic PLA")));
+    if (defect == "no bed")
+        cfg.erase("printable_area");
+    else if (defect == "no height")
+        cfg.erase("printable_height");
+    else if (defect == "no filament ids")
+        cfg.erase("filament_settings_id");
+    PlateData plates_out[5];
+    const int plate_slots[5] = {-1, 0, 1, 5, 0};
+    for (int i = 0; i < 5; ++i) {
+        plates_out[i].plate_index  = i;
+        plates_out[i].printer_slot = plate_slots[i];
+    }
+    plates_out[0].objects_and_instances = {{0, 0}, {4, 0}};
+    plates_out[1].objects_and_instances = {{1, 0}, {5, 0}};
+    plates_out[2].objects_and_instances = {{2, 0}, {4, 1}};
+    plates_out[3].objects_and_instances = {{6, 0}, {5, 1}};
+    plates_out[4].objects_and_instances = {{5, 2}};
+    ScopedTemporaryFile file(".3mf");
+    const std::string   path = file.string();
+    StoreParams         sp;
+    sp.path     = path.c_str();
+    sp.model    = &model;
+    sp.config   = &cfg;
+    sp.strategy = SaveStrategy::Zip64 | SaveStrategy::Silence;
+    for (PlateData& plate : plates_out)
+        sp.plate_data_list.push_back(&plate);
+    REQUIRE(store_bbs_3mf(sp));
+
+    LoadStrategy strategy = LoadStrategy::LoadModel | LoadStrategy::LoadConfig;
+    if (multi_printer)
+        strategy = strategy | LoadStrategy::MultiPrinter;
+    Model                     loaded;
+    ScopedTemporaryDir        load_dir("orca_slot_filaments_dst");
+    loaded.set_backup_path(load_dir.string());
+    DynamicPrintConfig        config;
+    ConfigSubstitutionContext ctxt{ForwardCompatibilitySubstitutionRule::Enable};
+    PlateDataPtrs             plates;
+    std::vector<Preset*>      project_presets;
+    bool                      is_bbl_3mf = false, is_orca_3mf = false;
+    Semver                    file_version;
+    REQUIRE(load_bbs_3mf(path.c_str(), &config, &ctxt, &loaded, &plates, &project_presets, &is_bbl_3mf, &is_orca_3mf,
+                         &file_version, nullptr, strategy));
+    release_PlateData_list(plates);
+    CHECK(loaded.printer_slots == slots);
+    auto object = [&loaded](const std::string& name) -> const ModelObject* {
+        for (const ModelObject* o : loaded.objects)
+            if (o->name == name)
+                return o;
+        return nullptr;
+    };
+    for (const char* name : {"ender", "voron", "mk4", "loose", "shared", "both", "stray"})
+        REQUIRE(object(name) != nullptr);
+    REQUIRE(object("voron")->volumes.size() == 2);
+
+    const bool mk4_active = active_slot == 1;
+    // Without filament ids OrcaSlicer caps nothing.
+    const bool capped = defect != "no filament ids";
+    // The GUI accepts an unnamed project printer.
+    const bool slots_own   = multi_printer && (defect.empty() || defect == "unnamed project printer");
+    const bool project_own = multi_printer && defect.empty();
+    // OrcaSlicer's cap with MK4 active: 1.
+    const bool project_cut = capped && mk4_active && !project_own;
+    const bool voron_cut   = capped && mk4_active && !slots_own;
+    // Valid for their own printer: kept.
+    CHECK(object("ender")->config.extruder() == (project_cut ? 1 : 3));
+    CHECK(object("stray")->config.extruder() == (project_cut ? 1 : 3));
+    // Counts 2, 3, 2: the largest, not first/last.
+    CHECK(object("both")->config.extruder() == (project_cut ? 1 : 3));
+    CHECK(object("voron")->config.extruder() == (voron_cut ? 1 : 2));
+    CHECK(object("voron")->volumes[1]->config.extruder() == (voron_cut ? 1 : 2));
+    // Above their own printer's count: 1.
+    CHECK(object("voron")->volumes[0]->config.extruder() == (capped && (mk4_active || slots_own) ? 1 : 3));
+    // Ender active (3), MK4 has 1.
+    CHECK(object("mk4")->config.extruder() == (capped && (mk4_active || slots_own) ? 1 : 2));
+    // On the active printer's plate or none.
+    CHECK(object("loose")->config.extruder() == (capped && mk4_active ? 1 : 3));
+    CHECK(object("shared")->config.extruder() == (capped && mk4_active ? 1 : 3));
+}
+
 TEST_CASE("A project with a plate id below 1 fails to load", "[3mf][Regression]")
 {
     const int plate_id = GENERATE(0, -1);

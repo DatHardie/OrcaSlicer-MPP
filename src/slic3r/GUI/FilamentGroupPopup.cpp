@@ -333,6 +333,9 @@ void FilamentGroupPopup::SetFilamentMapMode(const FilamentMapMode mode)
         if (m_slice_all) {
             auto plate_list = plater_ref->get_partplate_list().get_plate_list();
             for (int i = 0; i < plate_list.size(); ++i) {
+                // Other printers' plates keep their grouping.
+                if (plater_ref->keeps_plate_values(*plate_list[i]))
+                    continue;
                 plate_list[i]->set_filament_map_mode(mode);
             }
         }

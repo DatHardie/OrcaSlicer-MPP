@@ -3581,6 +3581,9 @@ void GCodeViewer::render_all_plates_stats(const std::vector<const GCodeProcessor
         PartPlateList& plate_list = wxGetApp().plater()->get_partplate_list();
         for (auto plate : plate_list.get_nonempty_plate_list())
         {
+            // Other printers use other filaments.
+            if (wxGetApp().plater()->keeps_plate_values(*plate))
+                continue;
             auto plate_print_statistics = plate->get_slice_result()->print_statistics;
             auto plate_extruders = plate->get_extruders(true);
             auto max_extruders_colors = wxGetApp().plater()->get_extruders_colors().size();

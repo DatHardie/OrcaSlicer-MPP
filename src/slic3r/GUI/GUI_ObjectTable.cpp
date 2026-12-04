@@ -1999,6 +1999,9 @@ void ObjectGridTable::construct_object_configs(ObjectGrid *object_grid)
 
     for (int i = 0; i < object_count; i++)
     {
+        // Other printers' objects use other process values.
+        if (m_panel->m_plater->keeps_object_values(i))
+            continue;
         ModelObject* object = m_panel->m_model->objects[i];
         ObjectGridRow* object_grid = new ObjectGridRow(i, 0, row_object);
         int plate_index;

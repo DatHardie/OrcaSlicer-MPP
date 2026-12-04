@@ -769,6 +769,9 @@ void ObjectList::update_filament_values_for_items(const size_t filaments_count)
         if (!item) continue;
 
         auto object = (*m_objects)[i];
+        // Other printers' objects keep their filaments.
+        if (wxGetApp().plater()->keeps_object_values(int(i)))
+            continue;
         wxString extruder;
         if (!object->config.has("extruder") || size_t(object->config.extruder()) > filaments_count) {
             extruder = "1";
@@ -822,6 +825,9 @@ void ObjectList::update_filament_values_for_items_when_delete_filament(const siz
             continue;
 
         auto     object = (*m_objects)[i];
+        // Other printers' objects keep their filaments.
+        if (wxGetApp().plater()->keeps_object_values(int(i)))
+            continue;
         wxString extruder;
         if (!object->config.has("extruder")) {
             extruder = std::to_string(1);

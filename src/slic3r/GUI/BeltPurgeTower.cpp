@@ -73,10 +73,15 @@ bool ensure_belt_purge_tower(Model &model, PartPlateList &partplate_list, Object
             obj_list->delete_object_from_list(size_t(*it));
         }
     };
+    // Other printers' plates keep their prisms.
+    auto keeps = [&partplate_list](int plate_idx) {
+        return wxGetApp().plater()->keeps_plate_values(*partplate_list.get_plate(plate_idx));
+    };
     auto all_prisms = [&]() {
         std::vector<int> all = stale_prisms;
-        for (const auto &v : prisms_by_plate)
-            all.insert(all.end(), v.begin(), v.end());
+        for (size_t i = 0; i < prisms_by_plate.size(); ++i)
+            if (!keeps(int(i)))
+                all.insert(all.end(), prisms_by_plate[i].begin(), prisms_by_plate[i].end());
         return all;
     };
 
@@ -87,7 +92,9 @@ bool ensure_belt_purge_tower(Model &model, PartPlateList &partplate_list, Object
     {
         const auto *belt_pre = wxGetApp().preset_bundle->printers.get_edited_preset().config.option<ConfigOptionBool>("belt_printer");
         if (belt_pre == nullptr || !belt_pre->value) {
-            std::fill(sigs.begin(), sigs.end(), BeltPurgeSignature{});
+            for (int i = 0; i < plate_count; ++i)
+                if (!keeps(i))
+                    sigs[size_t(i)] = BeltPurgeSignature{};
             const std::vector<int> all = all_prisms();
             if (all.empty())
                 return false;
@@ -363,6 +370,8 @@ bool ensure_belt_purge_tower(Model &model, PartPlateList &partplate_list, Object
     std::vector<int> to_delete = stale_prisms;
     std::vector<int> to_create;
     for (int plate_idx = 0; plate_idx < plate_count; ++plate_idx) {
+        if (keeps(plate_idx))
+            continue;
         const Plan             &plan     = plans[size_t(plate_idx)];
         const std::vector<int> &existing = prisms_by_plate[size_t(plate_idx)];
         BeltPurgeSignature     &sig      = sigs[size_t(plate_idx)];

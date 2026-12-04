@@ -3608,6 +3608,10 @@ Sidebar::Sidebar(Plater *parent)
     p->m_filament_area_wrapper->SetSizer(wrapper_sizer);
     p->m_filament_area_wrapper->Layout();
     scrolled_sizer->Add(p->m_filament_area_wrapper, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(SidebarProps::ContentMarginV())); // ORCA use vertical margin on parent otherwise it shows scrollbar even on 1 filament
+    // Presets wait for the plate's printer.
+    for (wxWindow* window : std::initializer_list<wxWindow*>{p->m_panel_printer_title, p->m_panel_printer_content,
+                                                            p->m_panel_filament_title, p->m_filament_area_wrapper})
+        Plater::lock_while_plate_unloaded(window);
     // ---- End filament area ----
     }
 
@@ -6157,7 +6161,12 @@ void Sidebar::add_custom_filament(wxColour new_col, const std::string& preset_na
         // Remap object/volume extruder IDs and paint data: anything >= insert_pos+1 (1-based) shifts up by 1
         int threshold_1based = (int)(insert_pos + 1);
         auto ebt_threshold = EnforcerBlockerType(threshold_1based);
+
+        int object_index = 0;
         for (auto* obj : wxGetApp().plater()->model().objects) {
+            // Other printers' objects keep their filaments.
+            if (wxGetApp().plater()->keeps_object_values(object_index++))
+                continue;
             if (obj->config.has("extruder")) {
                 int ext = obj->config.extruder();
                 if (ext >= threshold_1based)
@@ -7404,11 +7413,31 @@ struct Plater::priv
     bool m_activating_printer_slot{false};
     // Slot changes come from the opened project.
     bool m_loading_printer_slots{false};
+    // Undo waits for the plate's printer.
+    bool m_undo_printer_pending{false};
+    // Slice all left this plate's printer unloaded.
+    int m_slice_all_skipped_plate{-1};
+    // Slice all is selecting its first plate.
+    bool m_slice_all_starting{false};
+    // Stashed changes since save keep the star.
+    bool m_stashed_since_save{false};
+    // Slice all passed a plate unsliced.
+    bool m_slice_plate_skipped{false};
+    // Its printer slot is not loaded.
+    bool plate_printer_unloaded(const PartPlate& plate) const;
+    // Hints and refuses an unloaded current plate.
+    bool refuse_unloaded_plate();
+    void show_unloaded_plate();
+    void notify_missing_slot_preset(const PrinterSlot& slot, std::string text = {});
+    void notify_missing_slot_presets();
+    void refresh_missing_slot_notice();
+    void skip_slice_plate();
     void invalidate_plates_for_presets(Preset::Type type);
     void update_model_print_params();
     bool multi_printer_enabled() const;
     int first_plate_of_printer(const std::string& printer);
-    void stash_preset_changes(PrinterSlot& slot);
+    void jump_to_slot_plates(int slot);
+    bool stash_preset_changes(PrinterSlot& slot);
     void restore_preset_changes(PrinterSlot& slot);
     // False if the user cancels.
     bool resolve_leaving_printer_changes();
@@ -7416,12 +7445,19 @@ struct Plater::priv
     bool resolve_orphaned_printer_changes(const std::vector<int>& slots, bool can_cancel);
     void discard_preset_changes();
     void activate_printer_slot();
+    void load_skipped_printer();
     void switch_printer_slot(int slot);
     bool assign_plate_printer(int plate_index, const std::string& printer);
     void store_printer_slots(PlateDataPtrs& plate_data, Model& target);
     void plate_printer_info(int plate, PlateData& data);
     void send_plates_to_own_printers();
-    void restore_printer_slots(const PlateDataPtrs& plate_data, const std::string& json, const DynamicPrintConfig& project_config);
+    void wait_for_background_run();
+    void restore_printer_slots(const PlateDataPtrs& plate_data, const std::string& json, const DynamicPrintConfig& project_config, bool restored);
+    void load_plate_gcode_files();
+    std::vector<ColorRGBA> plate_printer_colours(int plate_id);
+    bool render_plate_printer_thumbnail(ThumbnailData& data, unsigned int w, unsigned int h, const ThumbnailsParams& params,
+                                        Camera::EType camera_type, Camera::ViewAngleType view, bool for_picking, bool ban_light);
+    void invalidate_slot_thumbnails(int slot);
     //BBS: add a flag to ignore cancel event
     bool m_ignore_event{false};
     bool m_slice_all{false};
@@ -7540,7 +7576,7 @@ struct Plater::priv
         }
         return res;
     }
-    void reset_project_dirty_after_save() { m_undo_redo_stack_main.mark_current_as_saved(); dirty_state.reset_after_save(); }
+    void reset_project_dirty_after_save() { m_stashed_since_save = false; m_undo_redo_stack_main.mark_current_as_saved(); dirty_state.reset_after_save(); }
     void reset_project_dirty_initial_presets() { dirty_state.reset_initial_presets(); }
 
 #if ENABLE_PROJECT_DIRTY_STATE_DEBUG_WINDOW
@@ -9271,6 +9307,8 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
             strategy = strategy | LoadStrategy::LoadAuxiliary;
         }
         if (load_config) strategy = strategy | LoadStrategy::CheckVersion;
+        // Objects of inactive printers keep their filaments.
+        if (multi_printer_enabled()) strategy = strategy | LoadStrategy::MultiPrinter;
         bool is_project_file = false;
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": is_project_file %1%, type_3mf %2%") % is_project_file % type_3mf;
         try {
@@ -9607,7 +9645,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                             if (const auto* colours_opt = config_loaded.option<ConfigOptionStrings>("filament_colour"))
                                 project_filament_count = colours_opt->size();
                             partplate_list.load_from_3mf_structure(plate_data, project_filament_count);
-                            restore_printer_slots(plate_data, model.printer_slots, config_loaded);
+                            restore_printer_slots(plate_data, model.printer_slots, config_loaded, strategy & LoadStrategy::Restore);
                             partplate_list.update_slice_context_to_current_plate(background_process);
                             this->preview->update_gcode_result(partplate_list.get_current_slice_result());
                             release_PlateData_list(plate_data);
@@ -10380,7 +10418,11 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
     q->skip_thumbnail_invalid = false;
     if (load_model && load_config) {
         if (model.objects.empty()) {
-            partplate_list.load_gcode_files();
+            // Plates load with their own printers.
+            if (q->has_plate_printers())
+                load_plate_gcode_files();
+            else
+                partplate_list.load_gcode_files();
             PartPlate * first_plate = nullptr, *cur_plate = nullptr;
             int plate_cnt = partplate_list.get_plate_count();
             int index = 0, first_plate_index = 0;
@@ -10422,6 +10464,9 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
         q->select_view_3D("3D");
         wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
     }
+    // Loaded slots missing presets, reported once.
+    if (m_loading_printer_slots)
+        notify_missing_slot_presets();
 
     if (load_model) {
         if (!q->m_exported_file && view3D != nullptr) {
@@ -11021,6 +11066,8 @@ void Plater::priv::reset(bool apply_presets_change, bool reload_presets)
     clear_warnings();
     m_active_printer_slot = -1;
     partplate_list.clear_printer_slots();
+    refresh_missing_slot_notice();
+    m_stashed_since_save = false;
 
     const std::string closed_project_name = into_u8(get_project_filename());
     if (!closed_project_name.empty() || !model.objects.empty()) {
@@ -11333,6 +11380,9 @@ void Plater::priv::schedule_auto_reslice_if_needed()
     // Another printer is only loaded briefly.
     if (multi_printer_enabled() && m_active_printer_slot != plate->printer_bed().slot)
         return;
+    // A printer switch keeps a running print.
+    if (m_switching_printer_slot && (background_process.running() || m_is_slicing))
+        return;
 
     if (background_process.running() || m_is_slicing) {
         // Remember to restart once the current slice stops and cancel it now.
@@ -11360,6 +11410,9 @@ void Plater::priv::schedule_auto_reslice_if_needed()
 void Plater::priv::trigger_auto_reslice_now()
 {
     this->auto_reslice_pending = false;
+    // The switch schedules it again.
+    if (m_switching_printer_slot)
+        return;
 
     AppConfig* cfg = wxGetApp().app_config;
     if (cfg == nullptr || !cfg->get_bool("auto_slice_after_change"))
@@ -11618,6 +11671,9 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         this->partplate_list.update_slice_context_to_current_plate(background_process);
         this->preview->update_gcode_result(partplate_list.get_current_slice_result());
     }
+    // The plate's printer is not loaded.
+    if (multi_printer_enabled() && plate_printer_unloaded(*background_process.get_current_plate()))
+        return return_state;
 
     background_process.fff_print()->set_check_multi_filaments_compatibility(wxGetApp().app_config->get("enable_high_low_temp_mixed_printing") == "false");
 
@@ -13114,6 +13170,9 @@ void Plater::priv::on_select_bed_type(wxCommandEvent &evt)
                 //update slice status
                 auto plate_list = partplate_list.get_plate_list();
                 for (auto plate : plate_list) {
+                    // Other printers' plates keep their bed type.
+                    if (q->keeps_plate_values(*plate))
+                        continue;
                     if (plate->get_bed_type() == btDefault) {
                         plate->update_slice_result_valid_state(false);
                     }
@@ -13222,11 +13281,8 @@ void Plater::priv::on_select_preset(wxCommandEvent &evt)
             std::string old_preset_name = wxGetApp().preset_bundle->printers.get_edited_preset().name;
 
             // A printer that has plates: go to them.
-            if (const int plate = first_plate_of_printer(preset_name); plate >= 0) {
-                q->select_plate(plate);
-                sidebar->update_presets(Preset::TYPE_PRINTER);
+            if (q->jump_to_printer_plates(preset_name))
                 return;
-            }
 
             update_objects_position_when_select_preset([this, &preset_type, &preset_name]() {
                 wxWindowUpdateLocker noUpdates2(sidebar->filament_panel());
@@ -13296,6 +13352,9 @@ void Plater::priv::on_select_preset(wxCommandEvent &evt)
 
         if (old_plate_pos.x() != cur_plate_pos.x() || old_plate_pos.y() != cur_plate_pos.y()) {
             for (int i = 0; i < plate_object.size(); ++i) {
+                // Other printers' objects moved with their rows.
+                if (q->keeps_plate_values(*cur_plate_list.get_plate(i)))
+                    continue;
                 view3D->select_object_from_idx(plate_object[i]);
                 this->sidebar->obj_list()->update_selections();
                 view3D->center_selected_plate(i);
@@ -13553,6 +13612,8 @@ bool Plater::priv::warnings_dialog()
 //BBS: add project slice logic
 void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
 {
+    // A skipped plate stays unsliced.
+    const bool skipped = std::exchange(m_slice_plate_skipped, false);
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": enter, m_ignore_event %1%, status %2%")%m_ignore_event %evt.status();
     //BBS:ignore cancel event for some special case
     if (m_ignore_event)
@@ -13649,7 +13710,7 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
 
     //BBS: set the current plater's slice result to valid
     // A failed export or upload keeps a complete FFF slice valid, so Print and Export can be run again.
-    if (!this->background_process.empty()) {
+    if (!this->background_process.empty() && !skipped) {
         const bool slice_valid = evt.success() ||
                                  (evt.export_failed() && printer_technology == ptFFF && this->background_process.finished());
         this->background_process.get_current_plate()->update_slice_result_valid_state(slice_valid);
@@ -13758,6 +13819,12 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
         update_fff_scene_only_shells();
         q->Thaw();
     }
+    load_skipped_printer();
+    // Apply the printer chosen during the run.
+    if (multi_printer_enabled() && !background_process.running() && !suppressed_backround_processing_update &&
+        partplate_list.get_curr_plate_index() != m_slice_all_skipped_plate &&
+        background_process.get_current_plate()->printer_bed().slot != m_active_printer_slot)
+        update_restart_background_process(false, true);
     sidebar->update_project_printers();
     if (auto_reslice_after_cancel) {
         auto_reslice_after_cancel = false;
@@ -14041,8 +14108,11 @@ void Plater::priv::on_action_slice_all(SimpleEvent&)
         m_slice_all_only_has_gcode = true;
         m_cur_slice_plate = 0;
         //select plate
+        m_slice_all_starting = true;
         q->select_plate(m_cur_slice_plate);
+        m_slice_all_starting = false;
         q->reslice();
+        load_skipped_printer();
         q->select_view_3D("Preview");
         //BBS: wish to select all plates stats item
         preview->get_canvas3d()->_update_select_plate_toolbar_stats_item(true);
@@ -14054,6 +14124,8 @@ void Plater::priv::on_action_print_plate(SimpleEvent&)
     if (q != nullptr) {
         BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << ":received print plate event\n" ;
     }
+    if (refuse_unloaded_plate())
+        return;
 
     PresetBundle& preset_bundle = *wxGetApp().preset_bundle;
     if (preset_bundle.use_bbl_network() || wxGetApp().app_config->get_bool("use_printer_agents")) {
@@ -14188,23 +14260,33 @@ void Plater::priv::on_action_print_all(SimpleEvent&)
     }
 }
 
+// Plates switch only after the previous run completes.
+void Plater::priv::wait_for_background_run()
+{
+    if (!background_process.running())
+        return;
+    wxBusyCursor wait;
+    wxWindowDisabler disabler;
+    while (background_process.running()) {
+        wxYield();
+        wxMilliSleep(30);
+    }
+}
+
 // Each sliced plate goes to its printer's host.
 void Plater::priv::send_plates_to_own_printers()
 {
-    // Plates switch only after the previous run completes.
-    auto wait_for_run = [this]() {
-        if (!background_process.running())
-            return;
-        wxBusyCursor wait;
-        wxWindowDisabler disabler;
-        while (background_process.running()) {
-            wxYield();
-            wxMilliSleep(30);
-        }
-    };
     const int original = partplate_list.get_curr_plate_index();
+    // Internal hops are no undo steps.
+    Plater::SuppressSnapshots no_snapshots(q);
     for (int i = 0; i < partplate_list.get_plate_count(); ++i) {
-        wait_for_run();
+        wait_for_background_run();
+        // Plates without their presets get a hint.
+        if (PartPlate* plate = partplate_list.get_plate(i); q->print_all_skips_plate(*plate)) {
+            if (!plate->is_all_instances_unprintable())
+                notify_missing_slot_preset(*partplate_list.printer_slot(plate->printer_bed().slot));
+            continue;
+        }
         if (!partplate_list.get_plate(i)->is_slice_result_ready_for_print())
             continue;
         // Selecting may invalidate the plate.
@@ -14212,7 +14294,7 @@ void Plater::priv::send_plates_to_own_printers()
             continue;
         q->send_gcode_legacy(PLATE_CURRENT_IDX, nullptr);
     }
-    wait_for_run();
+    wait_for_background_run();
     q->select_sliced_plate(original);
 }
 
@@ -14551,6 +14633,8 @@ void Plater::priv::generate_thumbnail(ThumbnailData &         data,
                                       bool                    for_picking,
                                       bool                    ban_light)
 {
+    if (render_plate_printer_thumbnail(data, w, h, thumbnail_params, camera_type, camera_view_angle_type, for_picking, ban_light))
+        return;
     view3D->get_canvas3d()->render_thumbnail(data, w, h, thumbnail_params, camera_type, camera_view_angle_type, for_picking, ban_light);
 }
 
@@ -14773,13 +14857,20 @@ void Plater::priv::init_notification_manager()
 
 void Plater::priv::update_objects_position_when_select_preset(const std::function<void()> &select_prest)
 {
+    const int slot = m_active_printer_slot;
     select_prest();
+    // Jumped to another printer: its plates stay.
+    if (m_active_printer_slot != slot)
+        return;
 
     wxGetApp().obj_list()->update_object_list_by_printer_technology();
 
     // Re-clamp wipe tower positions to new bed boundaries after preset change
     PartPlateList &cur_plate_list = this->partplate_list;
     for (size_t plate_id = 0; plate_id < cur_plate_list.get_plate_list().size(); ++plate_id) {
+        // Other printers' towers keep their place.
+        if (q->keeps_plate_values(*cur_plate_list.get_plate(int(plate_id))))
+            continue;
         cur_plate_list.set_default_wipe_tower_pos_for_plate(plate_id);
     }
 
@@ -15271,6 +15362,8 @@ void Plater::priv::set_bed_shape(const Pointfs       &shape,
         slot_bed.height_to_lid    = float(config->opt_float("extruder_clearance_height_to_lid"));
         slot_bed.height_to_rod    = float(config->opt_float("extruder_clearance_height_to_rod"));
         partplate_list.set_slot_printer_bed(m_active_printer_slot, std::move(slot_bed));
+        // Arrange uses the active printer's wrap area.
+        partplate_list.set_wrapping_exclude_area(wrapping_exclude_areas);
         // Only the selected plate draws the logo.
         partplate_list.update_logo_texture_filename(custom_texture);
         if (bed.set_shape(shape, printable_height, extruder_areas, extruder_heights, custom_model, force_as_custom,
@@ -15308,7 +15401,11 @@ void Plater::priv::set_bed_shape(const Pointfs       &shape,
         Vec3d min = bed.printable_bounding_box().min;
         double z = config->opt_float("printable_height");
 
-        partplate_list.reset_size(max.x() - min.x() - Bed3D::Axes::DefaultTipRadius, max.y() - min.y() - Bed3D::Axes::DefaultTipRadius, z);
+        // Other printers' plates keep towers and results.
+        if (multi_printer_enabled() && partplate_list.has_printer_beds())
+            partplate_list.set_project_printer_size(max.x() - min.x() - Bed3D::Axes::DefaultTipRadius, max.y() - min.y() - Bed3D::Axes::DefaultTipRadius, z);
+        else
+            partplate_list.reset_size(max.x() - min.x() - Bed3D::Axes::DefaultTipRadius, max.y() - min.y() - Bed3D::Axes::DefaultTipRadius, z);
         partplate_list.set_shapes(shape, exclude_areas, wrapping_exclude_areas, extruder_areas, extruder_heights, custom_texture, height_to_lid, height_to_rod);
 
         Vec2d new_shape_position = partplate_list.get_current_shape_position();
@@ -15332,25 +15429,48 @@ bool Plater::has_plate_printers() const
     return p->multi_printer_enabled() && p->partplate_list.has_printer_beds();
 }
 
+int Plater::active_printer_slot() const { return p->m_active_printer_slot; }
+
+// A slot switch only loads presets.
+bool Plater::keeps_plate_values(const PartPlate& plate) const
+{
+    if (!p->multi_printer_enabled())
+        return false;
+    return p->m_switching_printer_slot || plate.printer_bed().slot != p->m_active_printer_slot;
+}
+
+// Kept if all instances are on kept plates.
+bool Plater::keeps_object_values(int object_index) const
+{
+    if (!p->multi_printer_enabled())
+        return false;
+    if (p->m_switching_printer_slot)
+        return true;
+    const ModelObject* object = p->model.objects[object_index];
+    for (size_t i = 0; i < object->instances.size(); ++i) {
+        const int plate = p->partplate_list.find_instance(object_index, int(i));
+        if (plate < 0 || !keeps_plate_values(*p->partplate_list.get_plate(plate)))
+            return false;
+    }
+    return !object->instances.empty();
+}
+
+bool Plater::priv::plate_printer_unloaded(const PartPlate& plate) const
+{
+    return multi_printer_enabled() && plate.printer_bed().slot != m_active_printer_slot;
+}
+
 // First plate of another slot using this printer.
 int Plater::priv::first_plate_of_printer(const std::string& printer)
 {
-    if (!multi_printer_enabled() || !partplate_list.has_printer_beds())
+    if (!multi_printer_enabled() || !partplate_list.has_printer_beds() ||
+        printer == wxGetApp().preset_bundle->printers.get_selected_preset_name())
         return -1;
-    const std::string active = wxGetApp().preset_bundle->printers.get_selected_preset_name();
-    for (int i = 0; i < partplate_list.get_plate_count(); ++i) {
-        const int slot = partplate_list.get_plate(i)->printer_bed().slot;
-        if (slot == m_active_printer_slot)
-            continue;
-        const PrinterSlot* other = partplate_list.printer_slot(slot);
-        if (other != nullptr && other->printer == printer && printer != active)
-            return i;
-    }
-    return -1;
+    return partplate_list.first_plate_of_printer(printer, m_active_printer_slot);
 }
 
 // Unsaved changes move into the slot.
-void Plater::priv::stash_preset_changes(PrinterSlot& slot)
+bool Plater::priv::stash_preset_changes(PrinterSlot& slot)
 {
     PresetBundle& bundle = *wxGetApp().preset_bundle;
     auto stash = [](PresetCollection& presets, DynamicPrintConfig& changes) {
@@ -15365,8 +15485,11 @@ void Plater::priv::stash_preset_changes(PrinterSlot& slot)
     stashed |= stash(bundle.prints, slot.print_changes);
     slot.changed_filament = bundle.filaments.get_selected_preset_name();
     stashed |= stash(bundle.filaments, slot.filament_changes);
-    if (stashed && !m_loading_printer_slots)
+    if (stashed && !m_loading_printer_slots) {
+        m_stashed_since_save = true;
         q->set_plater_dirty(true);
+    }
+    return stashed;
 }
 
 // Orca's transfer cache reapplies them as edits.
@@ -15383,6 +15506,10 @@ void Plater::priv::restore_preset_changes(PrinterSlot& slot)
         changes.clear();
         return true;
     };
+    // Edits may belong to filament 2..n.
+    const std::vector<std::string>& names = bundle.filament_presets;
+    if (!slot.filament_changes.empty() && std::find(names.begin(), names.end(), slot.changed_filament) != names.end())
+        bundle.filaments.select_preset_by_name(slot.changed_filament, false);
     const bool printer_restored = restore(Preset::TYPE_PRINTER, bundle.printers, slot.printer_changes, slot.printer);
     // Dependent tabs were loaded with the saved printer.
     if (!restore(Preset::TYPE_PRINT, bundle.prints, slot.print_changes, slot.print) && printer_restored)
@@ -15392,6 +15519,158 @@ void Plater::priv::restore_preset_changes(PrinterSlot& slot)
 }
 
 static const Preset* fff_printer_preset(const std::string& printer);
+static std::optional<PlatePrinterBed> printer_bed_from(const DynamicPrintConfig& config);
+
+// Preset of a slot exists in this bundle.
+static bool slot_preset_available(Preset::Type type, const std::string& name)
+{
+    if (type == Preset::TYPE_PRINTER)
+        return fff_printer_preset(name) != nullptr;
+    PresetBundle& bundle = *wxGetApp().preset_bundle;
+    return (type == Preset::TYPE_PRINT ? bundle.prints : bundle.filaments).find_preset(name, false) != nullptr;
+}
+
+// Missing preset of a slot in this bundle.
+static std::optional<MissingSlotPreset> slot_missing_preset(const PrinterSlot& slot)
+{
+    return missing_slot_preset(slot, slot_preset_available);
+}
+
+// Links to the wizard or the import.
+void Plater::priv::notify_missing_slot_preset(const PrinterSlot& slot, std::string text)
+{
+    const std::optional<MissingSlotPreset> missing = slot_missing_preset(slot);
+    if (!missing)
+        return;
+    // System presets come with a vendor.
+    const bool system = !PresetBundle::find_preset_vendor(missing->name, missing->type).empty();
+    if (text.empty())
+        text = missing->type == Preset::TYPE_PRINTER ?
+            GUI::format(_u8L("The printer preset \"%1%\" is not available. Its plates are not sliced."), missing->name) :
+            GUI::format(_u8L("The preset \"%1%\" of printer \"%2%\" is not available. Its plates are not sliced."), missing->name,
+                        slot.printer);
+    const bool        filament = missing->type == Preset::TYPE_FILAMENT;
+    const StartPage   page     = filament ? StartPage::SP_FILAMENTS : StartPage::SP_PRINTERS;
+    const std::string link     = !system ? _u8L("Import Configs") : filament ? _u8L("Add filaments") : _u8L("Add printers");
+    notification_manager->push_notification(
+        NotificationType::MultiPrinterPresetsMissing, NotificationManager::NotificationLevel::ErrorNotificationLevel, text, link,
+        [system, page](wxEvtHandler*) {
+            // Not from inside the notification render.
+            wxGetApp().CallAfter([system, page]() {
+                if (system)
+                    wxGetApp().run_wizard(RunReason::RR_USER, page);
+                else
+                    wxGetApp().mainframe->load_config_file();
+            });
+            return true;
+        });
+}
+
+// All unloaded slots missing presets, once.
+void Plater::priv::notify_missing_slot_presets()
+{
+    const std::vector<int> slots = partplate_list.slots_missing_preset(m_active_printer_slot, slot_preset_available);
+    if (slots.empty())
+        return;
+    std::string printers;
+    for (const int slot : slots)
+        printers += (printers.empty() ? "\"" : ", \"") + partplate_list.printer_slot(slot)->printer + "\"";
+    const std::string text = slots.size() == 1 ?
+        std::string() :
+        GUI::format(_u8L("Presets of the printers %1% are not available. Their plates are not sliced."), printers);
+    notify_missing_slot_preset(*partplate_list.printer_slot(slots.front()), text);
+}
+
+// Lists only presets still missing.
+void Plater::priv::refresh_missing_slot_notice()
+{
+    if (!notification_manager->has_notification_of_type(NotificationType::MultiPrinterPresetsMissing))
+        return;
+    notification_manager->close_notification_of_type(NotificationType::MultiPrinterPresetsMissing);
+    notify_missing_slot_presets();
+}
+
+// Slice all goes on without this plate.
+void Plater::priv::skip_slice_plate()
+{
+    m_slice_plate_skipped = true;
+    m_is_slicing          = true;
+    SlicingProcessCompletedEvent evt(EVT_PROCESS_COMPLETED, 0, SlicingProcessCompletedEvent::Finished, nullptr);
+    wxQueueEvent(q, evt.Clone());
+}
+
+bool Plater::priv::refuse_unloaded_plate()
+{
+    const PartPlate* plate = partplate_list.get_curr_plate();
+    if (!plate_printer_unloaded(*plate))
+        return false;
+    if (const PrinterSlot* slot = partplate_list.printer_slot(plate->printer_bed().slot))
+        notify_missing_slot_preset(*slot);
+    return true;
+}
+
+// Plate's own result, without apply.
+void Plater::priv::show_unloaded_plate()
+{
+    partplate_list.update_slice_context_to_current_plate(background_process);
+    preview->update_gcode_result(partplate_list.get_current_slice_result());
+    update_print_volume_state();
+    // Volumes against this plate's bed.
+    view3D->get_canvas3d()->requires_check_outside_state();
+    view3D->get_canvas3d()->set_as_dirty();
+    main_frame->update_slice_print_status(MainFrame::eEventPlateUpdate, false, false);
+    // No paths of the previous plate; files stay unparsed.
+    if (!partplate_list.get_curr_plate()->is_slice_result_valid() || partplate_list.get_current_slice_result()->moves.empty())
+        q->reset_gcode_toolpaths();
+    if (is_preview_shown())
+        q->reload_print();
+}
+
+// Print all to own hosts skips them.
+bool Plater::print_all_skips_plate(const PartPlate& plate) const
+{
+    PresetBundle& bundle = *wxGetApp().preset_bundle;
+    if (!has_plate_printers() || bundle.use_bbl_network() || wxGetApp().app_config->get_bool("use_printer_agents"))
+        return false;
+    const PrinterSlot* slot = p->partplate_list.printer_slot(plate.printer_bed().slot);
+    return slot != nullptr && p->plate_printer_unloaded(plate) && slot_missing_preset(*slot).has_value();
+}
+
+bool Plater::current_plate_unloaded() const
+{
+    return p->plate_printer_unloaded(*p->partplate_list.get_curr_plate());
+}
+
+void Plater::activate_returned_presets()
+{
+    if (!has_plate_printers())
+        return;
+    // After the caller has finished saving.
+    wxGetApp().CallAfter([this]() {
+        if (!has_plate_printers() || is_loading_project() || (p->m_slice_all && p->m_is_slicing))
+            return;
+        const PartPlate*   plate = p->partplate_list.get_curr_plate();
+        const PrinterSlot* slot  = p->partplate_list.printer_slot(plate->printer_bed().slot);
+        if (p->plate_printer_unloaded(*plate) && slot != nullptr && !slot_missing_preset(*slot))
+            select_plate(p->partplate_list.get_curr_plate_index());
+        p->refresh_missing_slot_notice();
+    });
+}
+
+void Plater::lock_while_plate_unloaded(wxWindow* window, std::function<bool()> applies)
+{
+    if (!wxGetApp().app_config->get_bool("multi_printer_projects"))
+        return;
+    window->Bind(wxEVT_UPDATE_UI, [window, applies](wxUpdateUIEvent& evt) {
+        // Children's events pass on unchanged.
+        if (evt.GetEventObject() != window) {
+            evt.Skip();
+            return;
+        }
+        const Plater* plater = wxGetApp().plater();
+        evt.Enable(plater == nullptr || !plater->current_plate_unloaded() || (applies && !applies()));
+    });
+}
 
 // Save or discard changes of a leaving printer.
 bool Plater::priv::resolve_leaving_printer_changes()
@@ -15434,7 +15713,7 @@ bool Plater::priv::resolve_orphaned_printer_changes(const std::vector<int>& slot
         const PrinterSlot* orphan = partplate_list.printer_slot(slot);
         // Missing presets can be neither loaded nor saved.
         if (!ok || slot == m_active_printer_slot || orphan == nullptr || !orphan->has_changes() ||
-            partplate_list.first_plate_of_slot(slot) >= 0 || fff_printer_preset(orphan->printer) == nullptr)
+            partplate_list.first_plate_of_slot(slot) >= 0 || slot_missing_preset(*orphan))
             continue;
         switch_printer_slot(slot);
         if (m_active_printer_slot != slot)
@@ -15457,6 +15736,8 @@ bool Plater::priv::settle_printer_changes(int slot)
     const PrinterSlot* printer   = partplate_list.printer_slot(slot);
     const int          original  = partplate_list.get_curr_plate_index();
     const bool         was_dirty = q->is_project_dirty();
+    // Internal hops are no undo steps.
+    Plater::SuppressSnapshots no_snapshots(q);
     if (slot != m_active_printer_slot && printer != nullptr && printer->has_changes())
         q->select_plate(partplate_list.first_plate_of_slot(slot));
     const bool keep = slot != m_active_printer_slot || resolve_leaving_printer_changes();
@@ -15467,6 +15748,7 @@ bool Plater::priv::settle_printer_changes(int slot)
     }
     // Cancelling leaves a saved project unmodified.
     if (!keep && !was_dirty) {
+        m_stashed_since_save = false;
         q->update_project_dirty_from_presets();
         q->set_plater_dirty(false);
     }
@@ -15480,39 +15762,160 @@ void Plater::priv::activate_printer_slot()
     const int slot = partplate_list.get_curr_plate()->printer_bed().slot;
     if (slot == m_active_printer_slot)
         return;
+    // Slice all passes empty plates without loading.
+    const int plate = partplate_list.get_curr_plate_index();
+    if (m_slice_all && (m_is_slicing || m_slice_all_starting) && !background_process.running() &&
+        plate == m_cur_slice_plate && !partplate_list.plate_needs_printer(plate)) {
+        m_slice_all_skipped_plate = plate;
+        return;
+    }
     m_activating_printer_slot = true;
     ScopeGuard activating([this]() { m_activating_printer_slot = false; });
     switch_printer_slot(slot);
+}
+
+// Loads the printer Slice all skipped last.
+void Plater::priv::load_skipped_printer()
+{
+    if (!m_is_slicing && std::exchange(m_slice_all_skipped_plate, -1) == partplate_list.get_curr_plate_index()) {
+        activate_printer_slot();
+        update_model_print_params();
+    }
+}
+
+// Plate printer's colours; empty if active.
+std::vector<ColorRGBA> Plater::priv::plate_printer_colours(int plate_id)
+{
+    if (!multi_printer_enabled() || plate_id < 0 || plate_id >= partplate_list.get_plate_count())
+        return {};
+    const int slot = partplate_list.get_plate(plate_id)->printer_bed().slot;
+    if (slot == m_active_printer_slot)
+        return {};
+    // A running print keeps its printer's colours.
+    const Print* print = background_process.fff_print();
+    if (print != nullptr && background_process.running() && background_process.current_print() == print &&
+        print->get_plate_index() == plate_id)
+        return filament_colours_of(print->config());
+    const PrinterSlot* printer = partplate_list.printer_slot(slot);
+    return printer != nullptr ? filament_colours_of(printer->project) : std::vector<ColorRGBA>{};
+}
+
+// False leaves the thumbnail to the active printer.
+bool Plater::priv::render_plate_printer_thumbnail(ThumbnailData& data, unsigned int w, unsigned int h, const ThumbnailsParams& params,
+                                                  Camera::EType camera_type, Camera::ViewAngleType view, bool for_picking, bool ban_light)
+{
+    // Picking colours encode objects, not filaments.
+    if (for_picking)
+        return false;
+    std::vector<ColorRGBA> colours = plate_printer_colours(params.plate_id);
+    if (colours.empty())
+        return false;
+    GLCanvas3D*               canvas  = view3D->get_canvas3d();
+    const GLVolumeCollection& volumes = canvas->get_volumes();
+    // Volumes carry the active printer's colours.
+    const std::vector<ColorRGBA>                 shown = filament_colours_of(*config);
+    std::vector<std::pair<GLVolume*, ColorRGBA>> saved;
+    for (GLVolume* volume : volumes.volumes) {
+        if (volume == nullptr || volume->is_modifier || volume->is_wipe_tower || volume->volume_idx() < 0)
+            continue;
+        saved.emplace_back(volume, volume->color);
+        volume->color = plate_volume_colour(volume->color, shown, colours, volume->extruder_id);
+    }
+    ScopeGuard restore([&saved]() {
+        for (auto& [volume, colour] : saved)
+            volume->color = colour;
+    });
+    canvas->render_thumbnail(data, colours, w, h, params, model.objects, volumes, camera_type, view, false, ban_light);
+    return true;
+}
+
+// Redraws the plate thumbnails of a slot.
+void Plater::priv::invalidate_slot_thumbnails(int slot)
+{
+    if (q->using_exported_file() || q->skip_thumbnail_invalid)
+        return;
+    for (int i = 0; i < partplate_list.get_plate_count(); ++i)
+        if (PartPlate* plate = partplate_list.get_plate(i); plate->printer_bed().slot == slot) {
+            plate->thumbnail_data.reset();
+            plate->no_light_thumbnail_data.reset();
+        }
+    q->mark_plate_toolbar_image_dirty();
+}
+
+// Slot project values; towers belong to plates.
+static DynamicPrintConfig slot_project_values(const PresetBundle& bundle)
+{
+    DynamicPrintConfig values = bundle.project_config;
+    values.erase("wipe_tower_x");
+    values.erase("wipe_tower_y");
+    // Device state comes from live sync.
+    values.erase("has_filament_switcher");
+    values.erase("enable_filament_dynamic_map");
+    if (const ConfigOption* stats = bundle.printers.get_edited_preset().config.option("extruder_nozzle_stats"))
+        values.set_key_value("extruder_nozzle_stats", stats->clone());
+    return values;
 }
 
 // Stashes the active slot, loads another.
 void Plater::priv::switch_printer_slot(int slot)
 {
     ScopeGuard refresh_list([this]() { sidebar->update_project_printers(); });
+    // A running print keeps its printer's config.
+    ScopeGuard keep_run([this, scheduled = background_process_timer.IsRunning()]() {
+        if (!scheduled && background_process.running())
+            background_process_timer.Stop();
+    });
+    // Dialogs during the switch must not apply.
+    ScopeGuard unsuppress([this, suppressed = suppressed_backround_processing_update]() {
+        suppressed_backround_processing_update = suppressed;
+    });
+    suppressed_backround_processing_update = true;
     PresetBundle& bundle = *wxGetApp().preset_bundle;
-    // Keep the active printer if that is missing.
-    if (const PrinterSlot* target = partplate_list.printer_slot(slot);
-        target != nullptr && !target->printer.empty() && fff_printer_preset(target->printer) == nullptr) {
-        show_error(q, format_wxstr(_L("The printer preset \"%1%\" of this plate is not available."), target->printer));
+    // Keep the active printer if presets are missing.
+    if (const PrinterSlot* target = partplate_list.printer_slot(slot); target != nullptr && slot_missing_preset(*target)) {
+        notify_missing_slot_preset(*target);
         return;
     }
+    const std::vector<ColorRGBA> shown_before = filament_colours_of(*config);
+    bool stashed = false;
     if (PrinterSlot* leaving = partplate_list.printer_slot(m_active_printer_slot)) {
+        // Inactive plates show the stored colours.
+        const std::vector<ColorRGBA> stored = filament_colours_of(leaving->project);
         leaving->printer   = bundle.printers.get_selected_preset_name();
         leaving->print     = bundle.prints.get_selected_preset_name();
         leaving->filaments = bundle.filament_presets;
-        stash_preset_changes(*leaving);
+        leaving->project   = slot_project_values(bundle);
+        stashed            = stash_preset_changes(*leaving);
+        if (filament_colours_of(leaving->project) != stored)
+            invalidate_slot_thumbnails(m_active_printer_slot);
     }
     const PrinterSlot* entering = partplate_list.printer_slot(slot);
     if (entering == nullptr || entering->printer.empty()) {
         m_active_printer_slot = slot;
         return;
     }
+    const std::vector<ColorRGBA> entering_stored = filament_colours_of(entering->project);
+    // A plain switch keeps the saved state.
+    const PrinterSlot* left = partplate_list.printer_slot(m_active_printer_slot);
+    const bool plain        = !entering->has_changes() && (left == nullptr || !left->has_changes());
+    const bool saved        = plain && !is_project_dirty();
+    const bool quiet        = plain && !Slic3r::has_other_changes(false);
 
     const int previous    = m_active_printer_slot;
     m_active_printer_slot = slot;
     // Switching keeps the other plates' results.
     m_switching_printer_slot = true;
     ScopeGuard switching([this]() { m_switching_printer_slot = false; });
+    bundle.printers.find_preset(entering->printer, false, true)->is_visible = true; // force visible
+    // Bed type check sees the slot's edits.
+    if (bundle.printers.get_selected_preset_name() != entering->printer && !entering->printer_changes.empty())
+        wxGetApp().get_tab(Preset::TYPE_PRINTER)->cache_config_diff(entering->printer_changes.keys(), &entering->printer_changes);
+    // The bed type combo reads the remembered value.
+    if (entering->project.has("curr_bed_type"))
+        wxGetApp().app_config->set_printer_setting(entering->printer, "curr_bed_type",
+                                                   std::to_string(int(entering->project.opt_enum<BedType>("curr_bed_type"))));
+    // Same printer: no select_preset, no bed check.
+    const bool same_printer = bundle.printers.get_selected_preset_name() == entering->printer;
     if (bundle.printers.get_selected_preset_name() != entering->printer)
         wxGetApp().get_tab(Preset::TYPE_PRINTER)->select_preset(entering->printer, false, "", false, true);
     if (bundle.printers.get_selected_preset_name() != entering->printer) {
@@ -15521,21 +15924,73 @@ void Plater::priv::switch_printer_slot(int slot)
         show_error(q, format_wxstr(_L("The printer preset \"%1%\" of this plate is not available."), entering->printer));
         return;
     }
+    // Find a renamed print by its old name.
     if (!entering->print.empty() && bundle.prints.get_selected_preset_name() != entering->print)
-        wxGetApp().get_tab(Preset::TYPE_PRINT)->select_preset(entering->print, false, "", false, true);
-    // Filament slots stay, their presets follow the slot.
-    bool filaments_changed = false;
-    for (size_t i = 0; i < std::min(entering->filaments.size(), bundle.filament_presets.size()); ++i) {
-        const std::string& name = entering->filaments[i];
-        if (bundle.filament_presets[i] != name && bundle.filaments.find_preset(name, false) != nullptr) {
-            bundle.set_filament_preset(i, name);
-            filaments_changed = true;
-        }
+        wxGetApp().get_tab(Preset::TYPE_PRINT)->select_preset(bundle.prints.find_preset(entering->print, false)->name, false, "", false, true);
+    // Slot keeps its filament list and project values.
+    const std::vector<std::string> filaments_before = bundle.filament_presets;
+    const DynamicPrintConfig       project_before   = bundle.project_config;
+    if (!entering->filaments.empty()) {
+        if (entering->filaments.size() != bundle.filament_presets.size())
+            bundle.set_num_filaments(unsigned(entering->filaments.size()));
+        for (size_t i = 0; i < entering->filaments.size(); ++i)
+            if (bundle.filaments.find_preset(entering->filaments[i], false) != nullptr)
+                bundle.set_filament_preset(i, entering->filaments[i]);
+        bundle.filaments.select_preset_by_name(bundle.filament_presets.front(), false);
     }
-    if (filaments_changed)
+    DynamicPrintConfig project = entering->project;
+    // Only keys a slot stores, like project files.
+    const t_config_option_keys stored = slot_project_values(bundle).keys();
+    for (const std::string& key : project.keys())
+        if (std::find(stored.begin(), stored.end(), key) == stored.end())
+            project.erase(key);
+    // Nozzle badges need a reload too.
+    bool stats_changed = false;
+    if (const ConfigOption* stats = project.option("extruder_nozzle_stats")) {
+        DynamicPrintConfig& printer  = bundle.printers.get_edited_preset().config;
+        const ConfigOption* current  = printer.option("extruder_nozzle_stats");
+        stats_changed                = current == nullptr || !(*current == *stats);
+        printer.set_key_value("extruder_nozzle_stats", stats->clone());
+        project.erase("extruder_nozzle_stats");
+    }
+    bundle.project_config.apply(project);
+    const bool filaments_changed = stats_changed || bundle.filament_presets != filaments_before || !(bundle.project_config == project_before);
+    // Twins: the stash dropped edits shown in tabs.
+    if (filaments_changed || (same_printer && stashed))
         wxGetApp().load_current_presets(false);
     restore_preset_changes(*partplate_list.printer_slot(slot));
+    // Bed check as in Tab::select_preset.
+    const ParamsDialog* dialog = wxGetApp().params_dialog();
+    if (same_printer && !q->is_loading_project() && (dialog == nullptr || !dialog->IsShown()))
+        q->normalize_bed_types(false);
+    if (saved) {
+        reset_project_dirty_initial_presets();
+        update_project_dirty_from_presets();
+    }
+    if (quiet)
+        Slic3r::clear_other_changes(false);
     q->on_config_change(bundle.full_config());
+    // Inactive, its plates showed stored colours.
+    const std::vector<ColorRGBA> shown = filament_colours_of(*config);
+    if (shown != entering_stored)
+        invalidate_slot_thumbnails(slot);
+    // Slots without stored colours followed the old printer.
+    if (shown != shown_before)
+        for (int other = -1; other < int(partplate_list.printer_slots().size()); ++other)
+            if (other != slot && partplate_list.first_plate_of_slot(other) >= 0 &&
+                filament_colours_of(partplate_list.printer_slot(other)->project).empty())
+                invalidate_slot_thumbnails(other);
+    // A placeholder bed from loading gets replaced.
+    const int                            first = partplate_list.first_plate_of_slot(slot);
+    const std::optional<PlatePrinterBed> bed   = printer_bed_from(*config);
+    if (slot >= 0 && first >= 0 && bed) {
+        const PlatePrinterBed& current = partplate_list.get_plate(first)->printer_bed();
+        if (current.shape != bed->shape || current.height != bed->height) {
+            q->set_bed_shape();
+            // As in on_config_change: re-register rebuilt plates.
+            q->update();
+        }
+    }
 }
 
 // Bed of a printer config, without slot.
@@ -15651,10 +16106,11 @@ int Plater::add_printer_plate(const std::string& printer)
     return plate;
 }
 
-bool Plater::remove_printer(int slot)
+bool Plater::remove_printer(int slot, int to)
 {
     PartPlateList& plates = p->partplate_list;
-    if (!p->multi_printer_enabled() || slot < 0 || plates.first_plate_of_slot(slot) < 0)
+    if (!p->multi_printer_enabled() || slot < 0 || slot == to || plates.first_plate_of_slot(slot) < 0 ||
+        (to != -1 && plates.first_plate_of_slot(to) < 0))
         return false;
     if (is_background_process_slicing()) {
         show_error(this, _L("The printer cannot be removed while slicing."));
@@ -15664,8 +16120,15 @@ bool Plater::remove_printer(int slot)
     if (!p->settle_printer_changes(slot))
         return false;
     take_snapshot("remove printer");
-    plates.clear_slot_printer_beds(slot);
+    // Moved plates take other colours.
+    p->invalidate_slot_thumbnails(slot);
+    plates.clear_slot_printer_beds(slot, to);
     p->activate_printer_slot();
+    // Moved plates must fit the printer's bed types.
+    normalize_bed_types(false);
+    // Like a printer change in the sidebar.
+    if (const auto* pm = get_curr_printer_model(); pm != nullptr && p->m_active_printer_slot == to && !is_gcode_3mf())
+        plates.check_all_plate_local_bed_type(supported_bed_types(pm->not_support_bed_types));
     // Saved or discarded changes must not return.
     if (PrinterSlot* left = plates.printer_slot(slot)) {
         left->printer_changes.clear();
@@ -15678,6 +16141,32 @@ bool Plater::remove_printer(int slot)
     return true;
 }
 
+// Like Remove printer, towards the successor's slot.
+void Plater::merge_deleted_printer_plates(const std::string& deleted, const std::string& successor)
+{
+    PartPlateList& plates = p->partplate_list;
+    const int      from   = p->m_active_printer_slot;
+    // Canceled deletion keeps the deleted preset selected.
+    if (!has_plate_printers() || p->m_switching_printer_slot || p->m_activating_printer_slot || deleted == successor ||
+        wxGetApp().preset_bundle->printers.get_selected_preset_name() != successor)
+        return;
+    const int plate = plates.first_plate_of_printer(successor, from);
+    if (plate < 0)
+        return;
+    const int to = plates.get_plate(plate)->printer_bed().slot;
+    // Unloadable target: keep the slot, as before.
+    if (from >= 0 && slot_missing_preset(*plates.printer_slot(to)))
+        return;
+    // The project printer keeps its plates.
+    const int kept = from < 0 ? from : to;
+    if (!remove_printer(from < 0 ? to : from, kept))
+        return;
+    // Not found again as the successor's slot.
+    if (from >= 0)
+        plates.printer_slot(from)->printer = deleted;
+    p->jump_to_slot_plates(kept);
+}
+
 void Plater::select_printer_plates(int slot)
 {
     const int plate = p->partplate_list.first_plate_of_slot(slot);
@@ -15685,6 +16174,9 @@ void Plater::select_printer_plates(int slot)
         return;
     // The preview shows that plate, not all stats.
     if (is_preview_shown()) {
+        // Like the plate thumbnails while processing.
+        if (p->background_process.running())
+            return;
         p->preview->get_canvas3d()->reset_select_plate_toolbar_selection();
         select_sliced_plate(plate);
     } else
@@ -15693,6 +16185,108 @@ void Plater::select_printer_plates(int slot)
     if (wxGetApp().app_config->get_bool("multi_printer_zoom_to_bed"))
         p->camera.requires_zoom_to_plate = REQUIRES_ZOOM_TO_CUR_PLATE;
     get_current_canvas3D()->set_as_dirty();
+}
+
+// Printer chosen elsewhere: its plates, not a twin.
+bool Plater::jump_to_printer_plates(const std::string& printer)
+{
+    if (p->m_switching_printer_slot || p->m_activating_printer_slot)
+        return false;
+    const int plate = p->first_plate_of_printer(printer);
+    if (plate < 0)
+        return false;
+    p->jump_to_slot_plates(p->partplate_list.get_plate(plate)->printer_bed().slot);
+    return true;
+}
+
+void Plater::priv::jump_to_slot_plates(int slot)
+{
+    q->select_printer_plates(slot);
+    // Physical printer must match the active preset.
+    PresetBundle& bundle = *wxGetApp().preset_bundle;
+    if (bundle.physical_printers.has_selection() &&
+        bundle.physical_printers.get_selected_printer_preset_name() != bundle.printers.get_selected_preset_name())
+        bundle.physical_printers.unselect_printer();
+    // Combos show the printer actually active.
+    wxGetApp().get_tab(Preset::TYPE_PRINTER)->update_preset_choice();
+    sidebar->update_presets(Preset::TYPE_PRINTER);
+}
+
+// Selects it again, keeping the unsaved edits.
+static bool reselect_kept_preset(PresetCollection& presets, const std::string& name, DynamicPrintConfig changes = {})
+{
+    Preset* own = presets.find_preset(name, false, true);
+    if (own == nullptr || own->name != name)
+        return false;
+    if (presets.current_is_dirty())
+        changes.apply_only(presets.get_edited_preset().config, presets.current_dirty_options());
+    own->is_visible = true; // force visible
+    presets.select_preset_by_name(name, true);
+    presets.get_edited_preset().config.apply(changes);
+    return true;
+}
+
+// Printer replaced outside the tabs: to its plates.
+void Plater::jump_from_kept_printer(const std::string& kept, DynamicPrintConfig changes, bool saved,
+                                    const std::string& kept_print, const std::vector<std::string>& kept_filaments,
+                                    const DynamicPrintConfig& print_changes, const DynamicPrintConfig& filament_changes,
+                                    bool apply_tab_caches)
+{
+    PresetBundle&     bundle   = *wxGetApp().preset_bundle;
+    PresetCollection& printers = bundle.printers;
+    const std::string chosen   = printers.get_selected_preset_name();
+    const int         left     = p->m_active_printer_slot;
+    if (chosen == kept || !has_plate_printers() || p->m_switching_printer_slot || p->m_activating_printer_slot)
+        return;
+    const int plate = p->partplate_list.first_plate_of_printer(chosen, left);
+    if (plate < 0)
+        return;
+    const int slot = p->partplate_list.get_plate(plate)->printer_bed().slot;
+    // Saving replaced that slot's printer edits.
+    if (saved)
+        p->partplate_list.printer_slot(slot)->printer_changes.clear();
+    // The left slot keeps its presets and edits.
+    const bool reselect = reselect_kept_preset(printers, kept, std::move(changes));
+    const bool print_kept = kept_print.empty() || kept_print == bundle.prints.get_selected_preset_name() ||
+                            (reselect && reselect_kept_preset(bundle.prints, kept_print, print_changes));
+    // Filaments as in switch_printer_slot.
+    if (reselect && !kept_filaments.empty()) {
+        if (kept_filaments.size() != bundle.filament_presets.size())
+            bundle.set_num_filaments(unsigned(kept_filaments.size()));
+        for (size_t i = 0; i < kept_filaments.size(); ++i)
+            if (bundle.filaments.find_preset(kept_filaments[i], false) != nullptr)
+                bundle.set_filament_preset(i, kept_filaments[i]);
+        const std::vector<std::string>& names = bundle.filament_presets;
+        if (std::find(names.begin(), names.end(), bundle.filaments.get_selected_preset_name()) == names.end())
+            reselect_kept_preset(bundle.filaments, names.front(), filament_changes);
+    }
+    // Cached edits go to the kept presets.
+    if (apply_tab_caches)
+        for (Tab* tab : wxGetApp().tabs_list)
+            tab->apply_config_from_cache();
+    const bool filaments_kept = kept_filaments.empty() || bundle.filament_presets == kept_filaments;
+    p->jump_to_slot_plates(slot);
+    if (p->m_active_printer_slot == left)
+        wxGetApp().load_current_presets(false);
+    else if (PrinterSlot* record = p->partplate_list.printer_slot(left);
+             record != nullptr && !(reselect && print_kept && filaments_kept)) {
+        // Missing presets keep their names.
+        if (!reselect) {
+            record->printer = kept;
+            record->printer_changes.clear();
+        }
+        if (!print_kept) {
+            record->print = kept_print;
+            record->print_changes.clear();
+        }
+        if (!filaments_kept) {
+            record->filaments = kept_filaments;
+            record->filament_changes.clear();
+            record->changed_filament.clear();
+        }
+        if (slot_missing_preset(*record))
+            p->notify_missing_slot_presets();
+    }
 }
 
 // Saves slots and plate printers with the project.
@@ -15719,15 +16313,27 @@ void Plater::priv::store_printer_slots(PlateDataPtrs& plate_data, Model& target)
         slot.printer_changes.clear();
         slot.print_changes.clear();
         slot.filament_changes.clear();
+        slot.project.clear();
         return slot;
     };
     const PrinterSlot& project = *partplate_list.printer_slot(-1);
     data->project_printer      = m_active_printer_slot == -1 ? active(project) : project;
     if (data->active_slot >= 0)
         data->slots[data->active_slot] = active(data->slots[data->active_slot]);
+    // Project printer's bed if its preset goes missing.
+    const std::optional<DynamicPrintConfig> project_printer_config = data->active_slot >= 0 ? slot_printer_config(project) : std::nullopt;
+    if (const std::optional<PlatePrinterBed> bed = project_printer_config ? printer_bed_from(*project_printer_config) : std::nullopt) {
+        store_slot_bed(data->project_printer, *bed);
+        data->project_printer.project.apply_only(*project_printer_config,
+                                                 {"extruder_clearance_height_to_lid", "extruder_clearance_height_to_rod"}, true);
+    }
     for (size_t i = 0; i < saved_index.size(); ++i)
-        if (saved_index[i] >= 0)
+        if (saved_index[i] >= 0) {
             plate_data[i]->printer_slot = saved_index[i];
+            // Placeholder bed if the printer goes missing.
+            if (saved_index[i] != data->active_slot)
+                store_slot_bed(data->slots[saved_index[i]], partplate_list.get_plate(int(i))->printer_bed());
+        }
     // Print host addresses and credentials stay out.
     auto erase_secure_options = [](DynamicPrintConfig& config) {
         for (const char* key : {"print_host", "print_host_webui", "printhost_apikey", "printhost_cafile", "printhost_user",
@@ -15761,7 +16367,7 @@ void Plater::priv::plate_printer_info(int plate, PlateData& data)
 }
 
 // Rebuilds slots and beds before objects load.
-void Plater::priv::restore_printer_slots(const PlateDataPtrs& plate_data, const std::string& json, const DynamicPrintConfig& project_config)
+void Plater::priv::restore_printer_slots(const PlateDataPtrs& plate_data, const std::string& json, const DynamicPrintConfig& project_config, bool restored)
 {
     if (!multi_printer_enabled() || json.empty())
         return;
@@ -15776,15 +16382,30 @@ void Plater::priv::restore_printer_slots(const PlateDataPtrs& plate_data, const 
         const std::optional<DynamicPrintConfig> config = int(i) == data.active_slot ? std::optional(project_config) :
                                                                                       slot_printer_config(data.slots[i]);
         std::optional<PlatePrinterBed> bed = config ? printer_bed_from(*config) : std::nullopt;
+        // An invalid profile bed counts as missing.
+        if (!bed || !PartPlateList::valid_printer_bed(*bed)) {
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": printer not available: " << data.slots[i].printer;
+            // Plates keep the slot; switching sets the bed.
+            // The saved bed keeps the file's layout.
+            if (int(i) != data.active_slot)
+                bed = printer_bed_from(data.slots[i].project);
+            if (!bed || !PartPlateList::valid_printer_bed(*bed))
+                bed = printer_bed_from(project_config);
+        }
         if (bed)
             bed->slot = int(i);
-        else
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": printer not available: " << data.slots[i].printer;
         slot_beds.push_back(std::move(bed));
     }
+    // The active printer's logo, before the project printer's.
+    const std::string logo = partplate_list.get_logo_texture_filename();
     // Another slot active: restore project printer bed.
     if (data.active_slot >= 0 && slot_beds[data.active_slot]) {
-        if (const std::optional<DynamicPrintConfig> config = slot_printer_config(data.project_printer)) {
+        std::optional<DynamicPrintConfig> config = slot_printer_config(data.project_printer);
+        // Missing preset: the saved bed, if valid.
+        const std::optional<PlatePrinterBed> saved = printer_bed_from(data.project_printer.project);
+        if (!config && saved && PartPlateList::valid_printer_bed(*saved))
+            config = data.project_printer.project;
+        if (config) {
             auto points = [&config](const char* key) {
                 const auto* opt = config->option<ConfigOptionPoints>(key);
                 return opt != nullptr ? opt->values : Pointfs{};
@@ -15793,14 +16414,28 @@ void Plater::priv::restore_printer_slots(const PlateDataPtrs& plate_data, const 
                 const auto* opt = config->option<ConfigOptionString>(key);
                 return opt != nullptr ? opt->value : std::string();
             };
+            auto number = [&config](const char* key, float fallback) {
+                const auto* opt = config->option<ConfigOptionFloat>(key);
+                return opt != nullptr ? float(opt->value) : fallback;
+            };
             const std::optional<PlatePrinterBed> bed              = printer_bed_from(*config);
             const auto*                          extruder_areas   = config->option<ConfigOptionPointsGroups>("extruder_printable_area");
             const auto*                          extruder_heights = config->option<ConfigOptionFloatsNullable>("extruder_printable_height");
-            if (bed)
+            if (bed) {
                 q->set_bed_shape(points("printable_area"), points("bed_exclude_area"), points("wrapping_exclude_area"), bed->height,
                                  extruder_areas != nullptr ? extruder_areas->values : std::vector<Pointfs>{},
                                  extruder_heights != nullptr ? extruder_heights->values : std::vector<double>{},
                                  text("bed_custom_texture"), text("bed_custom_model"));
+                // set_bed_shape took heights from the old printer.
+                float  lid, rod;
+                int    width, depth;
+                double height;
+                partplate_list.get_height_limits(lid, rod);
+                partplate_list.get_plate_size(width, depth, height);
+                partplate_list.set_height_limits(number("extruder_clearance_height_to_lid", lid),
+                                                 number("extruder_clearance_height_to_rod", rod));
+                partplate_list.set_project_printer_size(width, depth, bed->height);
+            }
         }
     }
     std::vector<PlatePrinterBed> beds(plate_data.size());
@@ -15809,11 +16444,40 @@ void Plater::priv::restore_printer_slots(const PlateDataPtrs& plate_data, const 
         if (slot >= 0 && slot < int(slot_beds.size()) && slot_beds[slot])
             beds[i] = *slot_beds[slot];
     }
+    // Restored stashes are unsaved changes.
+    if (restored && (data.project_printer.has_changes() ||
+                     std::any_of(data.slots.begin(), data.slots.end(), [](const PrinterSlot& slot) { return slot.has_changes(); })))
+        m_stashed_since_save = true;
     partplate_list.set_printer_slots(std::move(data.slots), std::move(data.project_printer));
     partplate_list.load_printer_beds(std::move(beds));
-    if (data.active_slot >= 0 && slot_beds[data.active_slot])
+    if (data.active_slot >= 0 && slot_beds[data.active_slot]) {
         m_active_printer_slot = data.active_slot;
+        // Bed3D back from the project printer's bed.
+        const PlatePrinterBed& bed      = *slot_beds[data.active_slot];
+        const auto*            wrapping = project_config.option<ConfigOptionPoints>("wrapping_exclude_area");
+        const auto*            custom   = project_config.option<ConfigOptionString>("bed_custom_model");
+        q->set_bed_shape(bed.shape, bed.exclude_areas, wrapping != nullptr ? wrapping->values : Pointfs{}, bed.height,
+                         bed.extruder_areas, bed.extruder_heights, logo, custom != nullptr ? custom->value : std::string());
+    }
     m_loading_printer_slots = true;
+}
+
+// Sliced file: each plate with its printer's config.
+void Plater::priv::load_plate_gcode_files()
+{
+    const bool activating     = m_activating_printer_slot;
+    m_activating_printer_slot = true;
+    ScopeGuard restore_activating([this, activating]() { m_activating_printer_slot = activating; });
+    // Sliced files keep their plate images.
+    const bool skip_thumbnails = q->skip_thumbnail_invalid;
+    q->skip_thumbnail_invalid  = true;
+    ScopeGuard restore_thumbnails([this, skip_thumbnails]() { q->skip_thumbnail_invalid = skip_thumbnails; });
+    for (const int slot : plate_slot_order(partplate_list.gcode_plate_slots(), m_active_printer_slot)) {
+        if (slot != m_active_printer_slot)
+            switch_printer_slot(slot);
+        // A failed switch loads like OrcaSlicer.
+        partplate_list.load_gcode_files(slot);
+    }
 }
 
 void Plater::priv::invalidate_plates_for_presets(Preset::Type type)
@@ -15833,7 +16497,11 @@ void Plater::priv::invalidate_plates_for_presets(Preset::Type type)
             return std::any_of(other->filaments.begin(), other->filaments.end(), [&bundle](const std::string& name) {
                 return std::find(bundle.filament_presets.begin(), bundle.filament_presets.end(), name) != bundle.filament_presets.end();
             });
-        return false;
+        // Twins share the saved printer profile.
+        if (type == Preset::TYPE_PRINTER)
+            return other->printer == bundle.printers.get_selected_preset_name();
+        // Objects may sit on any printer's plates.
+        return type == Preset::TYPE_MODEL;
     };
     for (PartPlate* plate : partplate_list.get_plate_list()) {
         const int slot = plate->printer_bed().slot;
@@ -15849,10 +16517,13 @@ bool Plater::check_printer_slot_changes(const wxString& caption, const wxString&
         return true;
     PartPlateList& plates = p->partplate_list;
     const int original = plates.get_curr_plate_index();
+    // Internal hops are no undo steps.
+    SuppressSnapshots no_snapshots(this);
     std::vector<int> changed;
     for (int slot = -1; slot < int(plates.printer_slots().size()); ++slot) {
         const PrinterSlot* other = plates.printer_slot(slot);
-        if (slot != p->m_active_printer_slot && other != nullptr && other->has_changes())
+        // Missing presets can be neither loaded nor saved.
+        if (slot != p->m_active_printer_slot && other != nullptr && other->has_changes() && !slot_missing_preset(*other))
             changed.push_back(slot);
     }
     bool ok = true;
@@ -16174,7 +16845,7 @@ void Plater::priv::take_snapshot(const std::string& snapshot_name, const UndoRed
     //BBS: add PartPlateList as the paremeter for take_snapshot
     this->undo_redo_stack().release_least_recently_used();
 
-    dirty_state.update_from_undo_redo_stack(m_undo_redo_stack_main.project_modified());
+    dirty_state.update_from_undo_redo_stack(m_undo_redo_stack_main.project_modified() || m_stashed_since_save);
 
     // Save the last active preset name of a particular printer technology.
     ((this->printer_technology == ptFFF) ? m_last_fff_printer_profile_name : m_last_sla_printer_profile_name) = wxGetApp().preset_bundle->printers.get_selected_preset_name();
@@ -16326,9 +16997,14 @@ void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator 
         this->undo_redo_stack().redo(model, get_current_canvas3D()->get_canvas_type() == GLCanvas3D::CanvasAssembleView ? assemble_view->get_canvas3d()->get_gizmos_manager() : this->view3D->get_canvas3d()->get_gizmos_manager(), this->partplate_list, it_snapshot->timestamp)) {
         if (partplate_list.has_printer_beds() || m_active_printer_slot >= 0 || !printers_with_plates.empty()) {
             partplate_list.refresh_printer_rows();
+            // Apply once the plate's printer is loaded.
+            m_undo_printer_pending = partplate_list.get_curr_plate()->printer_bed().slot != m_active_printer_slot;
             wxGetApp().CallAfter([this, printers_with_plates]() {
                 activate_printer_slot();
                 resolve_orphaned_printer_changes(printers_with_plates, false);
+                refresh_missing_slot_notice();
+                if (std::exchange(m_undo_printer_pending, false))
+                    schedule_background_process();
             });
         }
         if (printer_technology_changed) {
@@ -16402,7 +17078,7 @@ void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator 
             view3D->get_canvas3d()->force_main_toolbar_left_action(view3D->get_canvas3d()->get_main_toolbar_item_id("layersediting"));
     }
 
-    dirty_state.update_from_undo_redo_stack(m_undo_redo_stack_main.project_modified());
+    dirty_state.update_from_undo_redo_stack(m_undo_redo_stack_main.project_modified() || m_stashed_since_save);
     update_title_dirty_status();
 }
 
@@ -16552,9 +17228,16 @@ void Plater::normalize_bed_types(bool multi_bed_changed)
 
     if (overrides_reset) {
         set_plater_dirty(true);
+        auto info = [this]() {
         show_info(this,
                   _L("The selected printer does not support multiple bed types.\nBed type overrides were reset to the global bed type."),
                   _L("Plate bed types reset"));
+        };
+        // A slot switch must not nest event loops.
+        if (p->m_switching_printer_slot)
+            CallAfter(info);
+        else
+            info();
     }
 
     // Refresh the controls after a capability change, even when no override was reset.
@@ -19229,10 +19912,10 @@ void Plater::update_plate_thumbnails(int plate_idx, bool force_update)
     PartPlate* plate = get_partplate_list().get_plate(plate_idx);
     ThumbnailsParams thumbnail_params = { {}, false, true, true, true, plate_idx};
     if (force_update || !plate->thumbnail_data.is_valid()) {
-        get_view3D_canvas3D()->render_thumbnail(plate->thumbnail_data, plate->plate_thumbnail_width, plate->plate_thumbnail_height, thumbnail_params, Camera::EType::Ortho);
+        p->generate_thumbnail(plate->thumbnail_data, plate->plate_thumbnail_width, plate->plate_thumbnail_height, thumbnail_params, Camera::EType::Ortho);
     }
     if (force_update || !plate->no_light_thumbnail_data.is_valid()) {
-        get_view3D_canvas3D()->render_thumbnail(plate->no_light_thumbnail_data, plate->plate_thumbnail_width, plate->plate_thumbnail_height, thumbnail_params,
+        p->generate_thumbnail(plate->no_light_thumbnail_data, plate->plate_thumbnail_width, plate->plate_thumbnail_height, thumbnail_params,
                                                 Camera::EType::Ortho, Camera::ViewAngleType::Iso, false, true);
     }
 }
@@ -20374,6 +21057,9 @@ void Plater::export_gcode(bool prefer_removable)
 
     if (p->process_completed_with_error == p->partplate_list.get_curr_plate_index())
         return;
+    // The default name needs the plate's own print.
+    if (p->multi_printer_enabled() && p->plate_printer_unloaded(*p->background_process.get_current_plate()))
+        p->wait_for_background_run();
 
     // If possible, remove accents from accented latin characters.
     // This function is useful for generating file names to be processed by legacy firmwares.
@@ -20477,6 +21163,9 @@ void Plater::export_gcode_3mf(bool export_all)
 
     if (p->process_completed_with_error == p->partplate_list.get_curr_plate_index())
         return;
+    // The default name needs the plate's own print.
+    if (p->multi_printer_enabled() && p->plate_printer_unloaded(*p->background_process.get_current_plate()))
+        p->wait_for_background_run();
 
     //calc default_output_file, get default output file from background process
     fs::path default_output_file;
@@ -21446,9 +22135,9 @@ int Plater::export_3mf(const boost::filesystem::path& output_path, SaveStrategy 
     PlateDataPtrs plate_data_list;
     p->partplate_list.store_to_3mf_structure(plate_data_list, (strategy & SaveStrategy::WithGcode || strategy & SaveStrategy::WithSliceInfo), export_plate_idx,
                                              strategy & SaveStrategy::WithStatistics);
-    // Only project saves carry printer slots.
+    // Printer uploads carry no printer slots.
     ScopeGuard clear_printer_slots([this]() { p->model.printer_slots.clear(); });
-    if (!(strategy & SaveStrategy::SkipModel))
+    if (!(strategy & SaveStrategy::SkipAuxiliary))
         p->store_printer_slots(plate_data_list, p->model);
 
     // Orca: non-BBL G-code isn't post-processed in place, so run the scripts on a copy before packing it.
@@ -21462,7 +22151,8 @@ int Plater::export_3mf(const boost::filesystem::path& output_path, SaveStrategy 
 
     // Backups (SkipStatic) don't pack G-code, so don't run user scripts for them.
     if ((strategy & SaveStrategy::WithGcode) && !(strategy & SaveStrategy::SkipStatic) &&
-        p->printer_technology == ptFFF && !wxGetApp().preset_bundle->is_bbl_vendor()) {
+        // With plate printers each plate's vendor decides.
+        p->printer_technology == ptFFF && (has_plate_printers() || !wxGetApp().preset_bundle->is_bbl_vendor())) {
         try {
             for (PlateData* pd : plate_data_list) {
                 if (pd == nullptr || pd->gcode_file.empty())
@@ -21474,6 +22164,9 @@ int Plater::export_3mf(const boost::filesystem::path& output_path, SaveStrategy 
                 plate->get_print(&print, nullptr, nullptr);
                 Print* fff_print = dynamic_cast<Print*>(print);
                 if (fff_print == nullptr)
+                    continue;
+                // BBL plates were processed while slicing.
+                if (has_plate_printers() && fff_print->is_BBL_printer())
                     continue;
 
                 std::string src_path    = pd->gcode_file; // in/out: becomes the post-processed copy if a script ran
@@ -21705,6 +22398,18 @@ void Plater::reslice()
         return;
     }
 
+    // Never sliced with another printer's presets.
+    if (PartPlate* plate = p->partplate_list.get_curr_plate(); p->plate_printer_unloaded(*plate)) {
+        BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": printer of plate " << plate->get_index() << " not loaded, skipped";
+        p->main_frame->update_slice_print_status(MainFrame::eEventPlateUpdate, false, false);
+        p->refuse_unloaded_plate();
+        // Only a starting Slice all goes on.
+        if (p->m_slice_all && !p->m_is_slicing && p->m_cur_slice_plate == plate->get_index() &&
+            p->m_cur_slice_plate < p->partplate_list.get_plate_count() - 1)
+            p->skip_slice_plate();
+        return;
+    }
+
     // In case SLA gizmo is in editing mode, refuse to continue
     // and notify user that he should leave it first.
     if (get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
@@ -21824,6 +22529,12 @@ int Plater::start_next_slice()
     // Stop arrange and (or) optimize rotation tasks.
     //this->stop_jobs();
 
+    // Never sliced with another printer's presets.
+    if (p->plate_printer_unloaded(*p->partplate_list.get_curr_plate())) {
+        p->skip_slice_plate();
+        return 0;
+    }
+
     //FIXME Don't reslice if export of G-code or sending to OctoPrint is running.
     // bitmask of UpdateBackgroundProcessReturnState
     unsigned int state = this->p->update_background_process(true, false, false);
@@ -21895,6 +22606,12 @@ void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn)
     DynamicPrintConfig* physical_printer_config = &Slic3r::GUI::wxGetApp().preset_bundle->printers.get_edited_preset().config;
     if (! physical_printer_config || p->model.objects.empty())
         return;
+    // The host belongs to the plate's missing printer.
+    if (p->refuse_unloaded_plate())
+        return;
+    // The default name needs the plate's own print.
+    if (p->multi_printer_enabled() && p->plate_printer_unloaded(*p->background_process.get_current_plate()))
+        p->wait_for_background_run();
 
     PrintHostJob upload_job(physical_printer_config);
     if (upload_job.empty())
@@ -22322,7 +23039,11 @@ void Plater::on_filament_count_change(size_t num_filaments)
         part_plate->update_first_layer_print_sequence(num_filaments);
     }
 
+    int object_index = 0;
     for (ModelObject* mo : wxGetApp().model().objects) {
+        // Other printers' objects keep their paint.
+        if (keeps_object_values(object_index++))
+            continue;
         for (ModelVolume* mv : mo->volumes) {
             mv->update_extruder_count(num_filaments);
         }
@@ -22349,7 +23070,11 @@ void Plater::on_filaments_delete(size_t num_filaments, size_t filament_id, int r
     const auto &is_mixed = is_mixed_before_delete.empty()
         ? wxGetApp().preset_bundle->project_config.option<ConfigOptionBools>("filament_is_mixed")->values
         : is_mixed_before_delete;
+    int object_index = 0;
     for (ModelObject *mo : wxGetApp().model().objects) {
+        // Other printers' objects keep their filaments.
+        if (keeps_object_values(object_index++))
+            continue;
         for (ModelVolume *mv : mo->volumes) {
             mv->update_extruder_count_when_delete_filament(num_filaments, filament_id + 1, replace_filament_id + 1, is_mixed);  // this function is 1 base
         }
@@ -22377,6 +23102,9 @@ void Plater::on_filaments_delete(size_t num_filaments, size_t filament_id, int r
 
     // update customize gcode
     for (auto item = p->model.plates_custom_gcodes.begin(); item != p->model.plates_custom_gcodes.end(); ++item) {
+        // Other printers' plates keep their tool changes.
+        if (const PartPlate* plate = p->partplate_list.get_plate(item->first); plate != nullptr && keeps_plate_values(*plate))
+            continue;
         auto iter = std::remove_if(item->second.gcodes.begin(), item->second.gcodes.end(), [filament_id](const CustomGCode::Item& gcode_item) {
             return (gcode_item.type == CustomGCode::Type::ToolChange && gcode_item.extruder == filament_id + 1);
         });
@@ -23533,6 +24261,11 @@ PartPlateList& Plater::get_partplate_list()
 
 void Plater::apply_background_progress()
 {
+    // Running or unloaded plates keep their print.
+    if ((p->multi_printer_enabled() && p->background_process.running() &&
+         p->background_process.get_current_plate()->printer_bed().slot != p->m_active_printer_slot) ||
+        p->plate_printer_unloaded(*p->partplate_list.get_curr_plate()))
+        return;
     PartPlate* part_plate = p->partplate_list.get_curr_plate();
     int plate_index = p->partplate_list.get_curr_plate_index();
     bool result_valid = part_plate->is_slice_result_valid();
@@ -23573,7 +24306,11 @@ int Plater::select_plate(int plate_index, bool need_slice)
     }
     const auto& preset_bundle = wxGetApp().preset_bundle;
 
-    if ((!ret) && (p->background_process.can_switch_print()))
+    // Without its printer the plate keeps its print.
+    const bool unloaded = !ret && p->plate_printer_unloaded(*p->partplate_list.get_curr_plate());
+    if (unloaded && p->background_process.can_switch_print())
+        p->show_unloaded_plate();
+    if ((!ret) && !unloaded && (p->background_process.can_switch_print()))
     {
         //select successfully
         p->partplate_list.update_slice_context_to_current_plate(p->background_process);
@@ -24104,6 +24841,12 @@ void Plater::open_platesettings_dialog(wxCommandEvent& evt) {
             if (curr_plate->printer_bed().assigned() && slot && slot->printer == preset.name)
                 selection = int(printer_names.size());
         }
+        // A missing printer is listed by name.
+        if (selection == 0 && curr_plate->printer_bed().assigned() && slot != nullptr && !slot->printer.empty()) {
+            printer_names.push_back(slot->printer);
+            labels.push_back(from_u8(slot->printer));
+            selection = int(printer_names.size());
+        }
         dlg.sync_printer_choices(labels, selection);
         dlg.enable_printer_choice(p->partplate_list.plate_count_of_slot(curr_plate->printer_bed().slot) > 1,
                                   curr_plate->printer_bed().slot < 0);
@@ -24266,7 +25009,11 @@ int Plater::select_plate_by_hover_id(int hover_id, bool right_click, bool isModi
             SimpleEvent event(EVT_GLCANVAS_PLATE_SELECT);
             p->on_plate_selected(event);
         }
-        if ((!ret)&&(p->background_process.can_switch_print()))
+        // Without its printer the plate keeps its print.
+        const bool unloaded = !ret && p->plate_printer_unloaded(*p->partplate_list.get_curr_plate());
+        if (unloaded && p->background_process.can_switch_print())
+            p->show_unloaded_plate();
+        if ((!ret) && !unloaded && (p->background_process.can_switch_print()))
         {
             //select successfully
             p->partplate_list.update_slice_context_to_current_plate(p->background_process);
@@ -24790,7 +25537,8 @@ void Plater::update_filament_volume_map(int extruder_id, int volume_type)
     auto& partplate_list       = get_partplate_list();
     for (int idx = 0; idx < partplate_list.get_plate_count(); ++idx) {
         auto plate = partplate_list.get_plate(idx);
-        if (!plate) continue;
+        // Other printers' plates keep their flow types.
+        if (!plate || keeps_plate_values(*plate)) continue;
         auto filament_map        = plate->get_filament_maps();
         auto filament_volume_map = plate->get_filament_volume_maps();
         if (filament_map.empty() || filament_volume_map.empty()) continue;

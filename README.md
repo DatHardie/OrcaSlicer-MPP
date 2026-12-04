@@ -13,9 +13,10 @@ Works now:
 - Selecting a plate switches to its printer, process and filament presets.
 - Each plate is sliced with its own printer.
 - A new plate takes the printer of the selected plate.
-- The project file stores the printer of each plate and unsaved preset changes ([format](docs/HLSD/multi-printer-3mf.md)).
+- The project file and sliced files (`.gcode.3mf`) store the printer of each plate and unsaved preset changes ([format](docs/HLSD/multi-printer-3mf.md)).
 - With a print host such as Moonraker, **Print** sends the selected plate to its printer, and **Print all** sends each sliced plate to its own printer.
 - **Project Printers** in the Prepare sidebar lists the printers with their plates. Adding a printer creates a plate for it, clicking a printer selects its plates, and removing a printer moves its plates to the project printer.
+- Choosing a printer that already has plates, for example in the printer settings or the nozzle selection, selects its plates like **Project Printers**.
 
 ## Use
 
@@ -38,14 +39,18 @@ This build can be installed and used next to OrcaSlicer:
 
 - Every printer keeps at least one plate. To drop a printer, remove it under **Project Printers**.
 - Selecting a plate switches the presets. Unsaved changes stay with their printer and mark the project as modified.
-- Removing a printer or rearranging plates discards the slice results of all plates.
+- **Slice all** loads only the printers of plates with objects. If the last plate is empty, its printer is loaded at the end.
+- Removing a printer discards the slice results of its plates.
+- **Statistics of all plates**, **Auto orient** for all plates and the object parameter table cover the plates of the active printer. With all plates sliced, the statistics open without slicing again.
+- Deleting the printer preset of the selected plate while another printer already uses the preset that replaces it moves its plates to that printer, like removing it. For the project printer, the other printer's plates move to the project printer instead.
 - If undo or redo drops a printer with unsaved changes, it asks until **Save** or **Discard** is chosen.
+- While a plate of a printer with a missing preset is selected, its printer, filament and process settings cannot be changed.
 - OrcaSlicer behaviour: saving a filament in the unsaved-changes dialog also sets filament 1 to it, and the print button returns to its default action after a printer change.
 
 ## Limitations
 
-- Presets of other printers are stored by name. They must exist where the project is opened.
-- Official OrcaSlicer, or this fork with the option off, opens such a project with all plates on one printer.
+- Presets of other printers are stored by name. They must exist where the project is opened. If a printer, process or filament preset of a printer is missing, its plates are not sliced or printed, their toolpaths from a sliced file are not shown, and **Slice all** and **Print all** to print hosts skip them. A notification links to **Import Configs** or, for system presets, to the **Setup Wizard**. Once the preset is back, they work again.
+- Official OrcaSlicer, or this fork with the option off, opens such a project or sliced file with all plates on one printer.
 - **Print** was tested with one real printer (upload without starting the print), **Print all** only with simulated Moonraker hosts. Bambu Lab network printing is not adapted.
 - Tested on Linux (x86_64) and Windows (x64, portable). The other downloads are not tested.
 

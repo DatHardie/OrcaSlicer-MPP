@@ -141,6 +141,8 @@ struct PrinterSlot
     DynamicPrintConfig print_changes;
     DynamicPrintConfig filament_changes;
     std::string changed_filament;
+    // Project values, e.g. colours, flush volumes, bed type.
+    DynamicPrintConfig project;
 
     bool has_changes() const { return !printer_changes.empty() || !print_changes.empty() || !filament_changes.empty(); }
 };
@@ -162,6 +164,27 @@ std::optional<PrinterSlotsData> select_saved_printer_slots(const std::vector<Pri
                                                            const std::vector<int>&         plate_slots,
                                                            int                             active_slot,
                                                            std::vector<int>&               plate_saved_index);
+// Filament colours of a config; empty if invalid.
+std::vector<ColorRGBA> filament_colours_of(const ConfigBase& config);
+// Volume colour in another printer's filaments.
+ColorRGBA plate_volume_colour(const ColorRGBA& shown, const std::vector<ColorRGBA>& active, const std::vector<ColorRGBA>& own,
+                              int filament_id);
+// Bed types except the model's unsupported ones.
+std::vector<BedType> supported_bed_types(const std::vector<std::string>& not_supported);
+// Distinct plate slots, the active one first.
+std::vector<int> plate_slot_order(const std::vector<int>& plate_slots, int active_slot);
+// Bed into project, keys as printer_bed_from reads.
+void store_slot_bed(PrinterSlot& slot, const PlatePrinterBed& bed);
+
+// A preset a printer slot names but lacks.
+struct MissingSlotPreset
+{
+    Preset::Type type{Preset::TYPE_INVALID};
+    std::string  name;
+};
+// First missing preset; none for an empty slot.
+std::optional<MissingSlotPreset> missing_slot_preset(const PrinterSlot&                                       slot,
+                                                     const std::function<bool(Preset::Type, const std::string&)>& available);
 
 class PartPlate : public ObjectBase
 {
@@ -399,6 +422,8 @@ public:
 
     DynamicPrintConfig* config() { return &m_config; }
     const PlatePrinterBed& printer_bed() const { return m_printer_bed; }
+    // Another printer's presets are loaded.
+    bool other_printer() const;
 
     // set print sequence per plate
     //bool print_seq_same_global = true;
@@ -995,6 +1020,8 @@ public:
     bool set_plate_printer_bed(int index, PlatePrinterBed bed);
     // New bed for every plate of a slot.
     bool set_slot_printer_bed(int slot, PlatePrinterBed bed);
+    // Project printer's size; other printers' plates keep results.
+    bool set_project_printer_size(int width, int depth, double height);
     // Recompute row positions and shapes, objects stay.
     void refresh_printer_rows();
     const std::vector<PrinterSlot>& printer_slots() const { return m_printer_slots; }
@@ -1005,11 +1032,20 @@ public:
     void set_printer_slots(std::vector<PrinterSlot> slots, PrinterSlot project_printer);
     // First plate of a slot, -1 if none.
     int first_plate_of_slot(int slot) const;
+    // First plate of another slot with this printer.
+    int first_plate_of_printer(const std::string& printer, int except_slot);
     int plate_count_of_slot(int slot) const;
+    // Objects or G-code need the plate's printer.
+    bool plate_needs_printer(int index) const;
+    // Slots of plates with G-code from 3MF.
+    std::vector<int> gcode_plate_slots() const;
+    // Slots with plates, except active, missing presets.
+    std::vector<int> slots_missing_preset(int                                                          active_slot,
+                                          const std::function<bool(Preset::Type, const std::string&)>& available) const;
     // Each printer keeps at least one plate.
     bool can_delete_plate(int index) const;
-    // Its plates go back to the project printer.
-    bool clear_slot_printer_beds(int slot);
+    // Its plates go to slot to (-1: project).
+    bool clear_slot_printer_beds(int slot, int to = -1);
     static bool valid_printer_bed(const PlatePrinterBed& bed);
     // One bed per plate; objects keep their positions.
     void load_printer_beds(std::vector<PlatePrinterBed> beds);
@@ -1057,6 +1093,13 @@ public:
         height_to_rod = m_height_to_rod;
     }
 
+    // Plates take them at the next set_shapes.
+    void set_height_limits(float height_to_lid, float height_to_rod)
+    {
+        m_height_to_lid = height_to_lid;
+        m_height_to_rod = height_to_rod;
+    }
+
     void set_height_limits_mode(PartPlate::HeightLimitMode mode)
     {
         m_height_limit_mode = mode;
@@ -1079,6 +1122,7 @@ public:
     Vec2d get_current_shape_position() { return compute_shape_position(m_current_plate, m_plate_cols); }
     Pointfs get_exclude_area() { return m_exclude_areas; }
     Pointfs get_wrapping_exclude_area() const { return m_wrapping_exclude_areas; }
+    void set_wrapping_exclude_area(const Pointfs& areas) { m_wrapping_exclude_areas = areas; }
 
     std::set<int> get_extruders(bool conside_custom_gcode = false) const;
 
@@ -1204,7 +1248,8 @@ public:
     void update_current_slice_result_state(bool valid) { m_plate_list[m_current_plate]->update_slice_result_valid_state(valid); }
     //is slice result valid or not
     bool is_all_slice_results_valid() const;
-    bool is_all_slice_results_ready_for_print() const;
+    // Skipped plates count as not there.
+    bool is_all_slice_results_ready_for_print(const std::function<bool(const PartPlate&)>& skip = {}) const;
     bool is_all_plates_ready_for_slice() const;
     bool is_all_slice_result_ready_for_export() const;
     void print() const;
@@ -1223,7 +1268,7 @@ public:
     int store_to_3mf_structure(PlateDataPtrs& plate_data_list, bool with_slice_info = true, int plate_idx = -1, bool with_statistics = false);
     int load_from_3mf_structure(PlateDataPtrs& plate_data_list, int filament_count = 1);
     //load gcode files
-    int load_gcode_files();
+    int load_gcode_files(std::optional<int> slot = std::nullopt);
 
     template<class Archive> void serialize(Archive& ar)
     {

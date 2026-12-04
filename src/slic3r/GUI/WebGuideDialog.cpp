@@ -20,6 +20,7 @@
 #include <exception>
 #include "slic3r/GUI/Event.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/Tab.hpp"
 #include <set>
 #include <ostream>
 #include <iterator>
@@ -1239,9 +1240,28 @@ bool GuideFrame::run()
     if (result == wxID_OK) {
         bool apply_keeped_changes = false;
         BOOST_LOG_TRIVIAL(info) << "GuideFrame returned ok";
+        // A newly chosen printer of other plates: jump.
+        const std::string              kept_printer   = app.preset_bundle->printers.get_selected_preset_name();
+        const std::string              kept_print     = app.preset_bundle->prints.get_selected_preset_name();
+        const std::vector<std::string> kept_filaments = app.preset_bundle->filament_presets;
         if (! this->apply_config(app.app_config, app.preset_bundle, app.preset_updater, apply_keeped_changes))
             return false;
 
+        // Kept changes go back with the slot.
+        auto kept_changes = [&app, apply_keeped_changes](Preset::Type type) {
+            const Tab* tab = apply_keeped_changes ? app.get_tab(type) : nullptr;
+            return tab != nullptr ? tab->get_cache_config() : DynamicPrintConfig();
+        };
+        const DynamicPrintConfig printer_changes  = kept_changes(Preset::TYPE_PRINTER);
+        const DynamicPrintConfig print_changes    = kept_changes(Preset::TYPE_PRINT);
+        const DynamicPrintConfig filament_changes = kept_changes(Preset::TYPE_FILAMENT);
+        // Jump first: Orca then loads the target slot.
+        if (Plater* plater = app.plater()) {
+            plater->jump_from_kept_printer(kept_printer, printer_changes, false, kept_print, kept_filaments, print_changes,
+                                           filament_changes, apply_keeped_changes);
+            // Installed presets may complete a slot.
+            plater->activate_returned_presets();
+        }
         if (apply_keeped_changes)
             app.apply_keeped_preset_modifications();
 

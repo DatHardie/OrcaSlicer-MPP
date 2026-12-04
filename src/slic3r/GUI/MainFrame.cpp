@@ -2563,6 +2563,11 @@ bool MainFrame::get_enable_slice_status()
         {
             enable = false;
         }
+        // Its printer is not loaded.
+        else if (m_plater->current_plate_unloaded())
+        {
+            enable = false;
+        }
     }
 
     // A mixed filament whose components were deleted, or whose components disagree in type,
@@ -2583,7 +2588,7 @@ bool MainFrame::get_enable_print_status()
     bool is_all_plates = wxGetApp().plater()->get_preview_canvas3D()->is_all_plates_selected();
     if (m_print_select == ePrintAll)
     {
-        if (!part_plate_list.is_all_slice_results_ready_for_print())
+        if (!part_plate_list.is_all_slice_results_ready_for_print([this](const PartPlate& plate) { return m_plater->print_all_skips_plate(plate); }))
         {
             enable = false;
         }
@@ -2658,6 +2663,9 @@ bool MainFrame::get_enable_print_status()
         }
         enable = enable && !is_all_plates;
     }
+    // Both clicks refuse unloaded plates.
+    if ((m_print_select == ePrintPlate || m_print_select == eSendGcode) && m_plater->current_plate_unloaded())
+        enable = false;
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": m_print_select %1%, enable= %2% ")%m_print_select %enable;
 
@@ -4086,6 +4094,9 @@ void MainFrame::load_config_file()
     MessageDialog dlg2(this,msg ,
                         _L("Import result"), wxOK);
     dlg2.ShowModal();
+    // Imported presets may complete a slot.
+    if (m_plater != nullptr)
+        m_plater->activate_returned_presets();
 }
 
 // Load a config file containing a Print, Filament & Printer preset from command line.
